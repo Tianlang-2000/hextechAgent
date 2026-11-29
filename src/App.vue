@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { Activity, ArrowDownToLine, ArrowRight, Check, ChevronRight, CircleHelp, Code2, Cpu, FileText, Folder, Hexagon, Layers3, LoaderCircle, Minus, Monitor, Pause, Play, Radar, Settings2, ShieldCheck, Sparkles, WandSparkles, X, Zap } from '@lucide/vue'
-import type { AgentState, ConnectionState, ModelCatalog } from './shared'
+import type { AgentState, ConnectionState, InboxState, ModelCatalog } from './shared'
 import ModelPreferences from './components/ModelPreferences.vue'
+import TaskInbox from './components/TaskInbox.vue'
 import { effortLabel, speedLabel, supportsEffort, supportsTier } from './generation-options'
 const overlay = location.hash === '#overlay'
 document.documentElement.classList.toggle('is-overlay',overlay)
 const state = ref<AgentState>({ status:'idle', settings:{ mode:'demo',root:'',executable:'',model:'',allowWrite:false,floating:true },account:'',quotaRemaining:null,files:0,rounds:0,solved:0,queued:0,currentFile:'',finding:null,backlog:[],report:'',reportPath:'',logs:[],error:'',reports:[] })
+const inbox = ref<InboxState>({ projects:[],cards:[],candidates:[],status:'idle',message:'',running:false,quotaRemaining:null,dailyCalls:0 })
+const isLegacy = computed(() => state.value.settings.experience === 'legacy')
 const settingsOpen = ref(false)
 const reportOpen = ref(false)
 const historicalReport = ref('')
@@ -42,6 +45,7 @@ const welcomeOpen = ref(false)
 const connection = ref<ConnectionState>({ status: 'unchecked', message: '登录后即可开始真实分析', email: '' })
 const connecting = computed(() => ['checking','login'].includes(connection.value.status))
 const running = computed(()=>!['idle','stopped','quota','error'].includes(state.value.status))
+const settingsLocked = computed(()=> isLegacy.value ? running.value : inbox.value.running || inbox.value.status === 'syncing')
 const statusText = computed(()=>({idle:'等待启动',watching:'正在巡检',thinking:'正在思考',choosing:'等待你的选择',executing:'正在处理方案',followup:'本轮处理完成',stopped:'巡检已停止',quota:'额度已用完',error:'需要处理连接'}[state.value.status]))
 const statusDetail = computed(()=> state.value.currentFile || (running.value ? '持续留意桌面的每一次变化' : '准备好后，让灵感开始流动'))
 const planIcons = [Zap,Layers3,WandSparkles]
@@ -52,6 +56,7 @@ const quotaText = computed(()=>state.value.settings.mode==='demo' ? '不消耗�
 let unsubscribe: (()=>void)|undefined
 let unsubscribeConnection: (()=>void)|undefined
 let unsubscribeModels: (()=>void)|undefined
+let unsubscribeInbox: (()=>void)|undefined
 let toastTimer: ReturnType<typeof setTimeout>
 function notify(text: string) { toast.value=text; clearTimeout(toastTimer); toastTimer=setTimeout(()=>toast.value='',4500) }
 async function action(name:string,payload?:unknown) {
@@ -71,29 +76,40 @@ watch(settingsOpen,async open=>{
   effort.value=state.value.settings.reasoningEffort||''; tier.value=state.value.settings.serviceTier||''
   rescanMinutes.value=state.value.settings.rescanMinutes??5
   dailyLimit.value=state.value.settings.dailyLimit??0
-  if(catalog.value.status==='idle'&&!running.value)await action('models-refresh')
+  if(catalog.value.status==='idle'&&!settingsLocked.value)await action('models-refresh')
 })
 async function selectMode(mode: 'demo' | 'codex') {
   if (await action('settings',{mode})) {
     if (mode==='codex') await action('connection-check')
-    else if (connection.value.status==='login') await action('cancel-login')
+    else {
+      if (connection.value.status==='login') await action('cancel-login')
+      if (!isLegacy.value && state.value.settings.onboardingDone) await action('inbox-demo')
+    }
   }
+}
+async function selectExperience(experience: 'inbox' | 'legacy') {
+  if (await action('settings',{experience}) && experience === 'inbox' && state.value.settings.mode === 'demo' && state.value.settings.onboardingDone) await action('inbox-demo')
 }
 async function startDemo() {
   pending.value=true
-  try { if (await action('settings',{mode:'demo',onboardingDone:true})) { welcomeOpen.value=false; await action('start') } }
+  try { if (await action('settings',{mode:'demo',onboardingDone:true})) { welcomeOpen.value=false; await action(isLegacy.value ? 'start' : 'inbox-demo') } }
   finally { pending.value=false }
 }
 async function connectFromWelcome() { welcomeOpen.value=false; settingsOpen.value=true; await selectMode('codex') }
 async function startConnected() {
   if (connection.value.status!=='ready') return
   if (invalidPreferences.value) { notify('请重新选择当前模型支持的推理强度和速度'); return }
-  if (await action('settings',{onboardingDone:true,...preferences()})) { settingsOpen.value=false; await action('start') }
+  if (await action('settings',{onboardingDone:true,...preferences()})) {
+    settingsOpen.value=false
+    if (isLegacy.value) await action('start')
+  }
 }
 onMounted(async()=>{
   if (window.hextech) {
     unsubscribe=window.hextech.onState(value=>{state.value=value})
     state.value=await window.hextech.getState()
+    unsubscribeInbox=window.hextech.onInbox(value=>{inbox.value=value})
+    inbox.value=await window.hextech.getInbox()
     executable.value=state.value.settings.executable; model.value=state.value.settings.model
     welcomeOpen.value=!overlay && !state.value.settings.onboardingDone
     unsubscribeConnection=window.hextech.onConnection(value=>{connection.value=value})
@@ -101,9 +117,10 @@ onMounted(async()=>{
     unsubscribeModels=window.hextech.onModels(value=>{catalog.value=value})
     catalog.value=await window.hextech.getModels()
     effort.value=state.value.settings.reasoningEffort||''; tier.value=state.value.settings.serviceTier||''
+    if (!overlay && !isLegacy.value && state.value.settings.mode === 'demo' && state.value.settings.onboardingDone) await action('inbox-demo')
   }
 })
-onUnmounted(()=>{unsubscribe?.();unsubscribeConnection?.();unsubscribeModels?.();clearTimeout(toastTimer)})
+onUnmounted(()=>{unsubscribe?.();unsubscribeInbox?.();unsubscribeConnection?.();unsubscribeModels?.();clearTimeout(toastTimer)})
 </script>
 
 <template>
@@ -111,10 +128,11 @@ onUnmounted(()=>{unsubscribe?.();unsubscribeConnection?.();unsubscribeModels?.()
     <header class="titlebar">
       <div class="brand"><span class="brand-mark"><Hexagon :size="23"/><span>H</span></span><strong>HEXTECH <em>AGENT</em></strong><span class="version">0.4</span></div>
       <div class="title-center"><span class="tiny-dot"/> {{ state.settings.mode==='demo' ? '演示空间' : 'CODEX · 本机连接' }}</div>
-      <div class="window-actions"><button v-if="overlay" title="收起卡牌，巡检继续" @click="action('hide-overlay')"><Minus :size="17"/></button><button v-else title="最小化" @click="action('minimize')"><Minus :size="17"/></button><button class="close-window" title="关闭并停止所有任务" @click="action('close')"><X :size="18"/></button></div>
+      <div class="window-actions"><button v-if="overlay" title="收起卡牌" @click="action('hide-overlay')"><Minus :size="17"/></button><button v-else title="最小化" @click="action('minimize')"><Minus :size="17"/></button><button class="close-window" title="退出海克斯" @click="action('close')"><X :size="18"/></button></div>
     </header>
 
-    <div class="app-body">
+    <TaskInbox v-if="!isLegacy" :state="inbox" :demo="state.settings.mode==='demo'" :overlay="overlay" :scheduled="state.settings.rescanMinutes!==0" :action="action" @settings="settingsOpen=true"/>
+    <div v-else class="app-body">
       <aside v-if="!overlay" class="sidebar">
         <div class="workspace-label">WORKSPACE</div>
         <button :class="['nav-item',{active:tab==='overview'}]" @click="tab='overview'"><Hexagon :size="18"/> 海克斯空间 <span class="nav-dot"/></button>
@@ -177,16 +195,17 @@ onUnmounted(()=>{unsubscribe?.();unsubscribeConnection?.();unsubscribeModels?.()
       </main>
     </div>
 
-    <div v-if="welcomeOpen" class="modal-backdrop"><section class="modal welcome-modal"><div class="welcome-brand"><Hexagon :size="58" :stroke-width="1"/><Sparkles :size="23"/></div><div class="eyebrow">WELCOME TO HEXTECH</div><h2>准备好了，轻松开始。</h2><p class="modal-intro">不用设置复杂参数。先看看海克斯怎样发现问题，<br/>再用三张牌帮你决定下一步。</p><div class="welcome-steps"><span><Check :size="14"/> 安装已经完成</span><span><ShieldCheck :size="14"/> 默认只读，不改你的文件</span><span><Monitor :size="14"/> 下次双击桌面图标即可打开</span></div><button class="run-button welcome-primary" data-testid="welcome-demo" :disabled="pending" @click="startDemo"><Play :size="16"/>先体验一下 <span>无需登录 · 不消耗额度</span></button><button class="welcome-connect" :disabled="pending" @click="connectFromWelcome">连接我的 ChatGPT，开始真实分析 <ArrowRight :size="15"/></button><p class="welcome-note">真实分析需要登录有 Codex 使用权限的账号。</p></section></div>
-    <div v-if="settingsOpen" class="modal-backdrop" @click.self="settingsOpen=false"><section class="modal"><div class="modal-heading"><h2>连接与设置</h2><button class="icon-button" @click="settingsOpen=false"><X :size="19"/></button></div><p class="modal-intro">先体验，或连接账号后分析自己的文件。</p><label>运行模式</label><div class="mode-selector"><button :class="{selected:state.settings.mode==='demo'}" :disabled="running||connecting" @click="selectMode('demo')"><Sparkles :size="17"/><strong>演示模式</strong><small>样例方案 · 无需登录</small></button><button :class="{selected:state.settings.mode==='codex'}" :disabled="running||connecting" @click="selectMode('codex')"><Cpu :size="17"/><strong>真实分析</strong><small>连接 ChatGPT 账号</small></button></div>
-    <div v-if="state.settings.mode==='codex'" :class="['connection-panel',connection.status]" aria-live="polite"><div class="connection-heading"><LoaderCircle v-if="connecting" class="spin" :size="18"/><Check v-else-if="connection.status==='ready'" :size="18"/><Cpu v-else :size="18"/><strong>{{ connection.status==='ready'?(connection.email||'账号已连接'):'ChatGPT 账号连接' }}</strong></div><p>{{ connection.message }}</p><div class="connection-actions"><button v-if="connection.status!=='ready'&&connection.status!=='login'" class="run-button" :disabled="connecting||running" @click="action('login')">登录 ChatGPT <ArrowRight :size="14"/></button><button v-if="connection.status==='login'" class="secondary-button" @click="action('cancel-login')">取消登录</button><button class="connection-retry" :disabled="connecting||running" @click="action('connection-check')">重新检查</button></div><small>连接组件已随安装包提供。登录在浏览器中完成，无需命令行。</small></div>
-    <p class="setting-note">{{ state.settings.mode==='codex'?'真实分析会将所选目录的文件节选交给模型处理，并使用账号额度。':'演示不会调用模型；下面的选择将在真实分析时生效。' }}</p>
-    <ModelPreferences v-model:model="model" v-model:effort="effort" v-model:tier="tier" :catalog="catalog" :disabled="running||connecting" @refresh="action('models-refresh')"/>
-    <div class="model-preferences"><label for="rescan-frequency">未变化文件的复查频率</label><select id="rescan-frequency" v-model.number="rescanMinutes" :disabled="running||connecting"><option :value="0">仅检查新增或修改</option><option :value="5">每个文件至少间隔 5 分钟</option><option :value="15">每个文件至少间隔 15 分钟</option><option :value="60">每个文件至少间隔 1 小时</option></select><p class="preference-note">新文件和修改仍会优先检查。减少复查频率可降低调用次数。</p></div>
-    <div class="model-preferences"><label for="daily-limit">每日调用次数上限</label><select id="daily-limit" v-model.number="dailyLimit" :disabled="running||connecting"><option :value="0">不限制</option><option :value="10">10 次</option><option :value="30">30 次</option><option :value="100">100 次</option></select><p class="preference-note">按本机自然日计数，问题分析和选牌处理各算一次；失败或中断也可能消耗一次。此上限不是账号额度。</p></div>
-    <details class="advanced-settings"><summary>高级选项 <span>通常无需修改</span></summary><label>连接组件路径 <span>留空使用内置组件</span></label><input v-model="executable" :disabled="running||connecting" placeholder="自动使用内置组件"/></details>
-    <div class="setting-toggle"><div><strong>桌面悬浮卡牌</strong><small>方案就绪后，在桌面弹出独立窗口</small></div><button :disabled="running" :class="['toggle',{on:state.settings.floating}]" @click="action('settings',{floating:!state.settings.floating})"><i/></button></div><div class="setting-toggle"><div><strong>选牌后允许修改文件</strong><small>默认关闭；开启后，选牌才会触发文件修改</small></div><button :disabled="running" :class="['toggle',{on:state.settings.allowWrite}]" @click="action('settings',{allowWrite:!state.settings.allowWrite})"><i/></button></div>
-    <p v-if="running" class="setting-note">先停止巡检，即可修改设置。</p><div class="modal-actions"><button class="secondary-button" @click="settingsOpen=false">关闭</button><button v-if="state.settings.mode==='codex'&&connection.status==='ready'" class="run-button" :disabled="running||connecting||invalidPreferences" @click="startConnected"><Play :size="15"/>开始真实巡检</button><button data-testid="settings-save" class="run-button" :disabled="running||connecting||invalidPreferences" @click="saveSettings"><Check :size="15"/>保存设置</button></div></section></div>
+    <div v-if="welcomeOpen" class="modal-backdrop"><section class="modal welcome-modal"><div class="welcome-brand"><Hexagon :size="58" :stroke-width="1"/><Sparkles :size="23"/></div><div class="eyebrow">WELCOME TO HEXTECH</div><h2>准备好了，轻松开始。</h2><p class="modal-intro">{{ isLegacy ? "体验从文件巡检到选择方案的完整流程。" : "看看海克斯如何从会话进度中发现待办，再把你选中的卡牌交给 Codex。" }}</p><div class="welcome-steps"><span><Check :size="14"/> 安装已经完成</span><span><ShieldCheck :size="14"/> 默认只读，不改你的文件</span><span><Monitor :size="14"/> 下次双击桌面图标即可打开</span></div><button class="run-button welcome-primary" data-testid="welcome-demo" :disabled="pending" @click="startDemo"><Play :size="16"/>先体验一下 <span>无需登录 · 不消耗额度</span></button><button class="welcome-connect" :disabled="pending" @click="connectFromWelcome">连接我的 ChatGPT <ArrowRight :size="15"/></button><p class="welcome-note">真实分析需要登录有 Codex 使用权限的账号。</p></section></div>
+    <div v-if="settingsOpen" class="modal-backdrop" @click.self="settingsOpen=false"><section class="modal"><div class="modal-heading"><h2>连接与设置</h2><button class="icon-button" @click="settingsOpen=false"><X :size="19"/></button></div><p class="modal-intro">连接后即可同步本机 Codex 会话。</p><label>运行模式</label><div class="mode-selector"><button :class="{selected:state.settings.mode==='demo'}" :disabled="settingsLocked||connecting" @click="selectMode('demo')"><Sparkles :size="17"/><strong>演示模式</strong><small>示例卡牌 · 无需登录</small></button><button :class="{selected:state.settings.mode==='codex'}" :disabled="settingsLocked||connecting" @click="selectMode('codex')"><Cpu :size="17"/><strong>Codex 模式</strong><small>连接 ChatGPT 账号</small></button></div>
+    <div v-if="state.settings.mode==='codex'" :class="['connection-panel',connection.status]" aria-live="polite"><div class="connection-heading"><LoaderCircle v-if="connecting" class="spin" :size="18"/><Check v-else-if="connection.status==='ready'" :size="18"/><Cpu v-else :size="18"/><strong>{{ connection.status==='ready'?(connection.email||'账号已连接'):'ChatGPT 账号连接' }}</strong></div><p>{{ connection.message }}</p><div class="connection-actions"><button v-if="connection.status!=='ready'&&connection.status!=='login'" class="run-button" :disabled="connecting||settingsLocked" @click="action('login')">登录 ChatGPT <ArrowRight :size="14"/></button><button v-if="connection.status==='login'" class="secondary-button" @click="action('cancel-login')">取消登录</button><button class="connection-retry" :disabled="connecting||settingsLocked" @click="action('connection-check')">重新检查</button></div><small>连接组件已随安装包提供。登录在浏览器中完成，无需命令行。</small></div>
+    <p class="setting-note">{{ state.settings.mode==='codex' ? (isLegacy ? '文件巡检会将所选目录的文件节选交给 Codex 分析，并使用账号额度。' : '海克斯会将所选项目的会话节选和项目笔记交给 Codex 分析，并使用账号额度。') : '演示不调用模型。' }}</p>
+    <ModelPreferences v-model:model="model" v-model:effort="effort" v-model:tier="tier" :catalog="catalog" :disabled="settingsLocked||connecting" @refresh="action('models-refresh')"/>
+    <div class="model-preferences"><label for="rescan-frequency">{{ isLegacy ? '未变化文件的复查频率' : '自动同步频率' }}</label><select id="rescan-frequency" v-model.number="rescanMinutes" :disabled="settingsLocked||connecting"><option :value="0">{{ isLegacy ? '仅检查新增或修改' : '仅手动同步' }}</option><option :value="5">{{ isLegacy ? '每个文件至少间隔 5 分钟' : '每 5 分钟' }}</option><option :value="15">{{ isLegacy ? '每个文件至少间隔 15 分钟' : '每 15 分钟' }}</option><option :value="60">{{ isLegacy ? '每个文件至少间隔 1 小时' : '每 1 小时' }}</option></select><p class="preference-note">{{ isLegacy ? '新文件和修改仍会优先检查。' : '自动同步开启后，只有近期有更新的会话才会调用模型。' }}</p></div>
+    <div class="model-preferences"><label for="daily-limit">每日调用次数上限</label><select id="daily-limit" v-model.number="dailyLimit" :disabled="settingsLocked||connecting"><option :value="0">不限制</option><option :value="10">10 次</option><option :value="30">30 次</option><option :value="100">100 次</option></select><p class="preference-note">按本机自然日计数，每次模型分析计一次，失败或中断也可能计入。</p></div>
+    <details class="advanced-settings"><summary>高级选项 <span>通常无需修改</span></summary><label>连接组件路径 <span>留空使用内置组件</span></label><input v-model="executable" :disabled="settingsLocked||connecting" placeholder="自动使用内置组件"/></details>
+    <div class="setting-toggle"><div><strong>桌面悬浮卡牌</strong><small>有新卡牌时，在桌面弹出独立窗口</small></div><button :disabled="settingsLocked" :class="['toggle',{on:state.settings.floating}]" @click="action('settings',{floating:!state.settings.floating})"><i/></button></div><div v-if="isLegacy" class="setting-toggle"><div><strong>选牌后允许修改文件</strong><small>默认关闭；开启后，选牌才会触发文件修改</small></div><button :disabled="settingsLocked" :class="['toggle',{on:state.settings.allowWrite}]" @click="action('settings',{allowWrite:!state.settings.allowWrite})"><i/></button></div>
+    <div class="setting-toggle"><div><strong>文件巡检模式</strong><small>切回单目录巡检，查看已有报告</small></div><button :disabled="settingsLocked||connecting" :class="['toggle',{on:isLegacy}]" role="switch" :aria-checked="isLegacy" aria-label="文件巡检模式" @click="selectExperience(isLegacy ? 'inbox' : 'legacy')"><i/></button></div>
+    <p v-if="settingsLocked" class="setting-note">先暂停同步或巡检，即可修改设置。</p><div class="modal-actions"><button class="secondary-button" @click="settingsOpen=false">关闭</button><button v-if="state.settings.mode==='codex'&&connection.status==='ready'" class="run-button" :disabled="settingsLocked||connecting||invalidPreferences" @click="startConnected"><Play :size="15"/>{{ isLegacy ? '开始真实巡检' : '进入项目空间' }}</button><button data-testid="settings-save" class="run-button" :disabled="settingsLocked||connecting||invalidPreferences" @click="saveSettings"><Check :size="15"/>保存设置</button></div></section></div>
     <div v-if="reportOpen" class="modal-backdrop" @click.self="reportOpen=false"><section class="modal report-modal"><div class="modal-heading"><h2>执行报告</h2><button class="icon-button" @click="reportOpen=false"><X :size="19"/></button></div><pre>{{ reportLoading ? '正在读取报告…' : reportText }}</pre><div class="modal-actions"><button class="run-button" @click="action('report',historicalId || undefined)"><ArrowDownToLine :size="16"/>打开报告文件</button></div></section></div>
     <div v-if="toast" class="toast"><CircleHelp :size="16"/>{{ toast }}</div>
   </div>

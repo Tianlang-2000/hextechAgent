@@ -53,9 +53,9 @@ export class CodexClient {
   onProgress: (value: string) => void = () => {}
   onLogin: (value: { loginId: string | null; success: boolean; error?: string | null }) => void = () => {}
 
-  async connect(executable = '', options: { allowSignedOut?: boolean } = {}) {
+  async connect(executable = '', options: { allowSignedOut?: boolean; cwd?: string } = {}) {
     this.close()
-    const child = spawn(executable || await findCodex(), ['app-server', '--listen', 'stdio://'], { stdio: 'pipe', windowsHide: true })
+    const child = spawn(executable || await findCodex(), ['app-server', '--listen', 'stdio://'], { cwd: options.cwd, stdio: 'pipe', windowsHide: true })
     this.child = child
     createInterface({ input: child.stdout }).on('line', line => {
       if (this.child !== child) return
@@ -136,7 +136,7 @@ export class CodexClient {
     }
     throw new Error('模型目录页数超出限制，请重新连接')
   }
-  async run(cwd: string, prompt: string, options: GenerationOptions & { write?: boolean; schema?: unknown; signal: AbortSignal }) {
+  async run(cwd: string, prompt: string, options: GenerationOptions & { write?: boolean; schema?: unknown; signal: AbortSignal; ephemeral?: boolean; config?: Record<string, unknown> }) {
     if (options.signal.aborted) throw new Error('任务已取消')
     const needsCatalog = !!(options.model || options.reasoningEffort || (options.serviceTier && options.serviceTier!=='default'))
     const models = needsCatalog ? await this.listModels() : []
@@ -144,6 +144,8 @@ export class CodexClient {
     if (options.model) validateGeneration(options,models)
     const result = await this.request('thread/start', {
       cwd, approvalPolicy: 'never', sandbox: options.write ? 'workspace-write' : 'read-only',
+      ...(options.ephemeral ? { ephemeral: true } : {}),
+      ...(options.config ? { config: options.config } : {}),
       ...(options.model ? { model: options.model } : {}),
     })
     if (options.signal.aborted) throw new Error('任务已取消')

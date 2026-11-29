@@ -1,24 +1,29 @@
-import { app, BrowserWindow, dialog, ipcMain, screen, shell } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, screen, shell } from 'electron'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { mkdirSync, mkdtempSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { AgentEngine } from './engine'
 import { ConnectionManager } from './connection'
-import type { Settings, AgentState } from '../src/shared'
+import { TaskInbox } from './inbox'
+import { directoryKey, validId } from './inbox-codex'
+import type { Settings, AgentState, InboxState } from '../src/shared'
 const dirname = path.dirname(fileURLToPath(import.meta.url))
 let main: BrowserWindow | null = null
 let overlay: BrowserWindow | null = null
 let engine: AgentEngine
 let connection: ConnectionManager
+let inbox: TaskInbox
 let quitting = false
 let shownFinding = ''
 const devURL = process.env.VITE_DEV_SERVER_URL
 const smokeTest = process.argv.includes('--smoke-test')
+const inboxSmoke = process.argv.includes('--smoke-inbox')
+const testing = smokeTest || inboxSmoke
 if (process.platform === 'win32') app.setAppUserModelId('com.hextech.agent')
-if (!smokeTest && !app.requestSingleInstanceLock()) app.quit()
+if (!testing && !app.requestSingleInstanceLock()) app.quit()
 app.on('second-instance',()=>{ if(main?.isMinimized()) main.restore(); main?.show(); main?.focus() })
-if (smokeTest) {
+if (testing) {
   app.commandLine.appendSwitch('disable-features','CalculateNativeWinOcclusion')
   const results = path.join(process.cwd(),'test-results')
   mkdirSync(results,{ recursive:true })
@@ -38,24 +43,44 @@ function createWindow(floating = false) {
     frame: false, transparent: floating, backgroundColor: floating ? '#00000000' : '#0c1014',
     alwaysOnTop: floating, skipTaskbar: floating, show: false,
     icon: app.isPackaged ? path.join(process.resourcesPath, 'brand/icon.png') : path.join(dirname, '../build/icon.png'),
-    webPreferences: { preload: path.join(dirname,'preload.mjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, ...(smokeTest ? {backgroundThrottling:false} : {}) },
+    webPreferences: { preload: path.join(dirname,'preload.mjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, ...(testing ? {backgroundThrottling:false} : {}) },
   })
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', (event,url) => { if (url !== window.webContents.getURL()) event.preventDefault() })
-  window.on('close', () => { if (!quitting) { quitting = true; void engine.stop().finally(() => app.quit()) } })
+  window.on('close', () => { if (!quitting) { quitting = true; void stopWork().finally(() => app.quit()) } })
   return window
+}
+async function stopWork() { await Promise.all([engine.stop(), inbox.stop()]) }
+function showOverlay() {
+  if (quitting) return
+  if (!overlay) {
+    overlay = createWindow(true)
+    overlay.once('ready-to-show', () => overlay?.showInactive())
+    void load(overlay,true)
+  } else overlay.showInactive()
 }
 function broadcast(state: AgentState) {
   for (const window of [main,overlay]) if (window && !window.isDestroyed()) window.webContents.send('hextech:state',state)
+  if (state.settings.experience !== 'legacy') {
+    if (!state.settings.floating) overlay?.hide()
+    return
+  }
   const identifier = `${state.finding?.id || ''}:${state.status}`
   if (state.settings.floating && (state.status === 'choosing' || state.status === 'followup') && identifier !== shownFinding) {
     shownFinding = identifier
-    if (!overlay) {
-      overlay = createWindow(true)
-      overlay.once('ready-to-show', () => overlay?.showInactive())
-      void load(overlay,true)
-    } else overlay.showInactive()
+    showOverlay()
   } else if (!['choosing','executing','followup'].includes(state.status) || !state.settings.floating) overlay?.hide()
+}
+
+let notifiedCards = new Set<string>()
+function broadcastInbox(state: InboxState) {
+  for (const window of [main, overlay]) if (window && !window.isDestroyed()) window.webContents.send('hextech:inbox', state)
+  if (!main || engine.state.settings.experience === 'legacy') return
+  const ready = state.cards.filter(card => card.status === 'ready')
+  const unseen = ready.some(card => !notifiedCards.has(card.id))
+  notifiedCards = new Set(ready.map(card => card.id))
+  if (!ready.length || !engine.state.settings.floating) overlay?.hide()
+  else if (unseen) showOverlay()
 }
 
 app.whenReady().then(async () => {
@@ -67,10 +92,19 @@ app.whenReady().then(async () => {
     'launch-plan.md': '# 产品发布计划\n\n本周完成桌面 demo 与 Codex 联调。\nTODO: 补上验收标准、负责人和回退策略。\n',
     'example.ts': "export async function loadTasks() {\n  const response = await fetch('/api/tasks')\n  return response.json()\n}\n",
   })) { try { await readFile(path.join(demoRoot,name)) } catch { await writeFile(path.join(demoRoot,name),text) } }
-  const defaults: Settings = { mode: 'demo', root: demoRoot, executable: '', model: '', reasoningEffort:'', serviceTier:'', allowWrite: false, floating: true, onboardingDone: false }
+  const defaults: Settings = { mode: 'demo', experience: 'inbox', root: demoRoot, executable: '', model: '', reasoningEffort:'', serviceTier:'', allowWrite: false, floating: true, onboardingDone: false }
   let saved: Partial<Settings> = {}
   try { saved = JSON.parse(await readFile(path.join(userDir,'settings.json'),'utf8')) } catch { /* First launch. */ }
-  engine = new AgentEngine({ ...defaults, ...saved, ...(smokeTest ? { mode: 'demo' as const, root: demoRoot, floating: true, onboardingDone: false } : {}), allowWrite: false },path.join(userDir,'reports'),broadcast)
+  engine = new AgentEngine({ ...defaults, ...saved, ...(testing ? { mode: 'demo' as const, experience: smokeTest ? 'legacy' as const : 'inbox' as const, root: demoRoot, floating: true, onboardingDone: false } : {}), allowWrite: false },path.join(userDir,'reports'),broadcast)
+  inbox = new TaskInbox(userDir, () => engine.state.settings, broadcastInbox, async (url, draft) => {
+    if (!app.getApplicationNameForProtocol('codex://threads/new')) throw new Error('没有找到可打开会话的 Codex 桌面应用')
+    await shell.openExternal(url)
+    if (draft) clipboard.writeText(draft)
+  })
+  const legacyRoot = saved.mode === 'codex' && typeof saved.root === 'string' &&
+    ![app.getPath('desktop'), demoRoot].some(root => directoryKey(root) === directoryKey(saved.root!)) ? saved.root : undefined
+  await inbox.load(legacyRoot)
+  for (const card of inbox.state.cards) if (card.status === 'ready') notifiedCards.add(card.id)
   connection = new ConnectionManager(state => {
     for (const window of [main, overlay]) if (window && !window.isDestroyed()) window.webContents.send('hextech:connection', state)
   }, url => shell.openExternal(url))
@@ -80,6 +114,11 @@ app.whenReady().then(async () => {
   ipcMain.handle('hextech:models',()=>connection.catalog)
   ipcMain.handle('hextech:connection', () => connection.state)
   ipcMain.handle('hextech:state', () => engine.state)
+  ipcMain.handle('hextech:inbox', () => inbox.state)
+  ipcMain.handle('hextech:inbox-threads', (_event, id: unknown) => {
+    if (!validId(id)) throw new Error('无效卡牌')
+    return inbox.threadsForCard(id)
+  })
   ipcMain.handle('hextech:report', (_event,id:unknown) => {
     if (typeof id !== 'string') throw new Error('无效报告')
     return engine.readReport(id)
@@ -90,8 +129,60 @@ app.whenReady().then(async () => {
     return result.canceled ? null : result.filePaths[0]
   })
   ipcMain.handle('hextech:action', async (_event,action: string,payload: any) => {
+    const requireId = (id: unknown) => {
+      if (!validId(id)) throw new Error('无效的项目或卡牌')
+      return id
+    }
     switch(action) {
-      case 'start': await engine.start(); break
+      case 'inbox-demo': await inbox.showDemo(); break
+      case 'inbox-start': await inbox.start(); break
+      case 'inbox-stop': await inbox.stop(); break
+      case 'inbox-sync': await inbox.sync(); break
+      case 'inbox-discover': await inbox.discoverProjects(); break
+      case 'inbox-add': {
+        const selected = typeof payload === 'string' && inbox.state.candidates.find(item => item.root === payload)
+        if (selected) await inbox.addProject(selected.root)
+        else if (payload === undefined) {
+          const result = await dialog.showOpenDialog(main!, { title: '添加 Codex 项目目录', properties: ['openDirectory'] })
+          if (!result.canceled && result.filePaths[0]) await inbox.addProject(result.filePaths[0])
+        } else throw new Error('请选择列表中的 Codex 项目')
+        break
+      }
+      case 'inbox-remove': await inbox.removeProject(requireId(payload)); break
+      case 'inbox-notes': {
+        if (typeof payload?.text !== 'string') throw new Error('无效笔记')
+        await inbox.saveNotes(requireId(payload.id), payload.text)
+        break
+      }
+      case 'inbox-standalone': {
+        if (typeof payload !== 'string') throw new Error('无效任务')
+        await inbox.addStandalone(payload)
+        break
+      }
+      case 'inbox-disposition': {
+        if (!['ready', 'later', 'dismissed', 'resolved'].includes(payload?.status)) throw new Error('无效卡牌状态')
+        await inbox.disposition(requireId(payload.id), payload.status)
+        break
+      }
+      case 'inbox-source': await inbox.openSource(requireId(payload)); break
+      case 'inbox-bind': await inbox.bindThread(requireId(payload?.id), requireId(payload?.threadId)); break
+      case 'inbox-handoff': {
+        if (typeof payload?.prompt !== 'string') throw new Error('无效任务')
+        await inbox.handoff(requireId(payload.id), payload.prompt, payload.projectId === undefined ? undefined : requireId(payload.projectId), payload.standalone === true)
+        break
+      }
+      case 'inbox-folder': {
+        const key = requireId(payload)
+        const root = inbox.state.projects.find(project => project.id === key)?.root ?? inbox.state.cards.find(card => card.id === key)?.target?.cwd
+        if (!root) throw new Error('工作目录暂不可用')
+        const error = await shell.openPath(root)
+        if (error) throw new Error(error)
+        break
+      }
+      case 'start':
+        if (engine.state.settings.experience !== 'legacy' || !engine.state.settings.root) throw new Error('请先选择巡检目录')
+        await engine.start()
+        break
       case 'stop': await engine.stop(); break
       case 'connection-check': await connection.check(engine.state.settings.executable); break
       case 'models-refresh': await connection.refreshModels(engine.state.settings.executable); break
@@ -108,12 +199,20 @@ app.whenReady().then(async () => {
         if ([0,5,15,60].includes(payload?.rescanMinutes)) clean.rescanMinutes = payload.rescanMinutes
         if (Number.isInteger(payload?.dailyLimit) && payload.dailyLimit >= 0 && payload.dailyLimit <= 1000) clean.dailyLimit = payload.dailyLimit
         if (typeof payload?.onboardingDone === 'boolean') clean.onboardingDone = payload.onboardingDone
+        if (payload?.experience === 'inbox' || payload?.experience === 'legacy') clean.experience = payload.experience
         if (payload?.mode === 'demo' || payload?.mode === 'codex') {
           clean.mode = payload.mode
-          if (payload.mode !== engine.state.settings.mode) clean.root = payload.mode === 'demo' ? demoRoot : app.getPath('desktop')
+          if (payload.mode !== engine.state.settings.mode) clean.root = payload.mode === 'demo' ? demoRoot : (legacyRoot ?? '')
         }
         const changedExecutable=clean.executable!==undefined&&clean.executable!==engine.state.settings.executable
+        const changedView = (clean.mode !== undefined && clean.mode !== engine.state.settings.mode) ||
+          (clean.experience !== undefined && clean.experience !== engine.state.settings.experience)
+        if (changedView || changedExecutable) {
+          await stopWork()
+          overlay?.hide()
+        }
         await engine.configure(clean)
+        if (changedView) inbox.resetMode()
         await engine.refreshReports()
         if(changedExecutable)connection.invalidate()
         await writeFile(path.join(userDir,'settings.json'),JSON.stringify(engine.state.settings,null,2),'utf8')
@@ -128,13 +227,47 @@ app.whenReady().then(async () => {
       case 'minimize': main?.minimize(); break
       case 'hide-overlay': overlay?.hide(); break
       case 'show-overlay': if (overlay) overlay.show(); break
-      case 'close': quitting = true; connection.close(); await engine.stop(); app.quit(); break
+      case 'close': quitting = true; connection.close(); await stopWork(); app.quit(); break
       default: throw new Error('未知操作')
     }
   })
   main = createWindow()
   main.once('ready-to-show', () => main?.show())
   await load(main)
+  if (inboxSmoke) {
+    try {
+      const until = Date.now() + 15_000
+      const page = main.webContents
+      const renderFrame = () => page.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))')
+      const waitFor = async (expression: string) => {
+        while (!(await page.executeJavaScript(expression))) {
+          if (Date.now() > until) throw new Error(`Card inbox smoke timed out: ${expression}`)
+          await new Promise(resolve => setTimeout(resolve, 80))
+        }
+      }
+      await waitFor('Boolean(document.querySelector("[data-testid=welcome-demo]"))')
+      await page.executeJavaScript('document.querySelector("[data-testid=welcome-demo]").click()')
+      await waitFor('document.querySelectorAll("[data-testid=task-card]").length === 2')
+      await renderFrame()
+      await writeFile(path.join(process.cwd(), 'test-results', 'inbox.png'), (await page.capturePage()).toPNG())
+      await page.executeJavaScript('document.querySelector("[data-testid=task-edit]").click()')
+      await waitFor('document.querySelector("#handoff-draft")?.value.length > 0')
+      await renderFrame()
+      await writeFile(path.join(process.cwd(), 'test-results', 'inbox-handoff.png'), (await page.capturePage()).toPNG())
+      await page.executeJavaScript('document.querySelector("[data-testid=task-handoff]").click()')
+      await waitFor('document.querySelectorAll("[data-testid=task-card]").length === 1')
+      if (!inbox.state.cards.some(card => card.status === 'handed-off' && card.target?.threadId)) throw new Error('Demo did not route the card to the source thread')
+      if (!overlay || overlay.webContents.isDestroyed()) throw new Error('Card overlay was not created')
+      quitting = true
+      await stopWork()
+      app.exit(0)
+    } catch (error) {
+      console.error(error)
+      quitting = true
+      await stopWork()
+      app.exit(1)
+    }
+  }
   if (smokeTest) {
     try {
       const outputDir = path.join(process.cwd(),'test-results')
@@ -204,4 +337,4 @@ app.whenReady().then(async () => {
   }
 }).catch(error => { console.error(error); app.exit(1) })
 app.on('window-all-closed', () => app.quit())
-app.on('before-quit', () => { quitting = true; connection?.close(); if (engine) void engine.stop() })
+app.on('before-quit', () => { quitting = true; connection?.close(); if (engine && inbox) void stopWork() })

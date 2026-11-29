@@ -18,7 +18,7 @@ npm test
 npm run build
 ```
 
-涉及 Electron 窗口、预加载接口或卡牌交互时，再运行 `npm run test:desktop`。涉及真实 Codex 协议时，说明所用 CLI 版本、验证步骤及账号类型；不要提交令牌、账号凭据、私有文件内容或本机报告。
+涉及 Electron 窗口、预加载接口或卡牌交互时，运行 `npm run test:inbox` 验证待办卡牌，运行 `npm run test:desktop` 验证文件巡检。涉及真实 Codex 协议时，说明所用 CLI 版本、验证步骤及账号类型。请从提交中排除令牌、账号凭据、私有文件内容和本机报告。
 
 文档和界面文案以中文为主。请区分已经实现的行为、历史验证结果和未来计划。
 

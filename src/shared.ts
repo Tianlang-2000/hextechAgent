@@ -3,7 +3,7 @@ export interface Plan { id: string; title: string; subtitle: string; description
 export interface Finding { id: string; title: string; summary: string; evidence: string[]; evidenceLocations?: (number | null)[]; category: string; plans: Plan[]; source: string; contentHash?: string }
 export interface ReportEntry { id: string; title: string; source: string; createdAt: string; mode: Settings['mode']; write: boolean; root: string; file: string }
 export interface Analysis { hasIssue: boolean; title: string; summary: string; evidence: string[]; category: string; plans: Plan[] }
-export interface Settings { mode: 'demo' | 'codex'; root: string; executable: string; model: string; reasoningEffort?: string; serviceTier?: string; rescanMinutes?: number; dailyLimit?: number; allowWrite: boolean; floating: boolean; onboardingDone?: boolean }
+export interface Settings { mode: 'demo' | 'codex'; experience?: 'inbox' | 'legacy'; root: string; executable: string; model: string; reasoningEffort?: string; serviceTier?: string; rescanMinutes?: number; dailyLimit?: number; allowWrite: boolean; floating: boolean; onboardingDone?: boolean }
 export interface ModelOption { model: string; name: string; description: string; isDefault: boolean; defaultEffort: string; efforts: { id: string; description: string }[]; tiers: { id: string; name: string; description: string }[] }
 export interface ModelCatalog { status: 'idle' | 'loading' | 'ready' | 'error'; models: ModelOption[]; error: string }
 export interface ConnectionState { status: 'unchecked' | 'checking' | 'ready' | 'signed-out' | 'login' | 'error'; message: string; email: string }
@@ -13,6 +13,25 @@ export interface AgentState {
   files: number; rounds: number; solved: number; queued: number; currentFile: string;
   finding: Finding | null; backlog: Finding[]; report: string; reportPath: string; logs: Log[]; error: string;
   reports: ReportEntry[];
+}
+export interface InboxProject { id: string; name: string; root: string; notes: string; inactive?: boolean }
+export type CardRoute = 'continue' | 'project' | 'standalone' | 'choose'
+export interface CardSource {
+  threadId: string; turnId: string; threadName: string; quote: string; updatedAt: number
+}
+export interface TaskChoice { label: string; prompt: string }
+export interface TaskCard {
+  id: string; projectId: string | null; title: string; reason: string; prompt: string;
+  choices?: TaskChoice[];
+  source?: CardSource; route: CardRoute; status: 'ready' | 'later' | 'dismissed' | 'handed-off' | 'resolved';
+  updatedAt: number; snoozedUntil?: number; target?: { cwd: string; threadId?: string; openedAt?: number; draft?: string };
+}
+export interface ProjectCandidate { root: string; name: string }
+export interface ThreadCandidate { id: string; name: string; updatedAt: number }
+export interface InboxState {
+  projects: InboxProject[]; cards: TaskCard[]; candidates: ProjectCandidate[];
+  status: 'idle' | 'syncing' | 'waiting' | 'error'; message: string; running: boolean;
+  updatedAt?: number; quotaRemaining: number | null; dailyCalls: number;
 }
 export interface HextechAPI {
   getReport(id: string): Promise<string>;
@@ -24,5 +43,8 @@ export interface HextechAPI {
   onState(callback: (state: AgentState) => void): () => void;
   action(action: string, payload?: unknown): Promise<void>;
   chooseRoot(): Promise<string | null>;
+  getInbox(): Promise<InboxState>;
+  onInbox(callback: (state: InboxState) => void): () => void;
+  getInboxThreads(id: string): Promise<ThreadCandidate[]>;
 }
 declare global { interface Window { hextech?: HextechAPI } }

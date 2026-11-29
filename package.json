@@ -2,7 +2,7 @@
   "name": "hextech-agent",
   "version": "0.4.0",
   "private": true,
-  "description": "复用本机 Codex 的桌面巡检助手，以三张方案卡呈现代码与工作问题的下一步",
+  "description": "从本机 Codex 项目会话发现下一步，将待办做成海克斯卡牌",
   "homepage": "https://github.com/Tianlang-2000/hextechAgent",
   "repository": {
     "type": "git",
@@ -21,6 +21,7 @@
     "test": "tsx --test tests/*.test.ts",
     "check:codex": "tsx tests/connection-check.ts",
     "test:desktop": "npm run build && electron . --smoke-test",
+    "test:inbox": "npm run build && electron . --smoke-inbox",
     "start": "electron .",
     "preview": "vite --host 127.0.0.1",
     "prepare:runtime": "node scripts/prepare-runtime.mjs",

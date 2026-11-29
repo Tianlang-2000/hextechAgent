@@ -10,7 +10,7 @@ codex app-server --listen stdio://
 
 Electron 主进程发送 JSON-RPC 请求，接收账号、额度、回合状态和模型结果。模型推理和工具运行由 Codex 提供。
 
-这不是模拟点击 ChatGPT 或 Codex 桌面窗口，也不是读取已有聊天记录。海克斯会创建自己的 Codex 回合，并复用本机 Codex 能访问的登录与配置。
+默认卡牌工作台使用 App Server 读取本机会话。文件巡检模式使用独立的分析会话。两种模式都复用本机 Codex 能访问的登录与配置。
 
 官方协议说明：[Codex App Server](https://learn.chatgpt.com/docs/app-server)。本文中的具体字段对应本项目实现，不表示所有未来版本都保持兼容。
 
@@ -44,7 +44,17 @@ npm run check:codex -- --analyze
 
 它仅向模型提供一段固定示例，并校验三个方案的返回结构。这一步会使用 Codex 额度。
 
-## 调用顺序
+## 待办卡牌协议
+
+- `thread/list` 按工作目录、更新时间和本机来源读取会话元数据。项目目录建议使用同一 `cwd` 字符串匹配，优先复用桌面项目主目录。
+- `thread/turns/list` 读取有限页数的历史。分析输入限于已完成回合的用户文字和助手回复，并限制节选总长度。原始完整历史不写入海克斯的卡牌库。
+- 临时 `thread/start` 和带 `outputSchema` 的 `turn/start` 在应用数据目录生成卡牌。回合使用只读沙箱，关闭用于文件执行的 shell 工具、网络工具、连接应用和已配置的 MCP 服务，并校验依据是否确实出现在所给节选中。出牌用的上下文由海克斯的项目笔记和会话节选提供。模型留空时，选择 `model/list` 中的默认模型。
+- 接续原会话使用官方的 `codex://threads/<id>` 桌面链接，打开前通过 `thread/read` 核对目标目录。新任务使用 `codex://threads/new?path=...&prompt=...` 打开原生草稿。海克斯复制可编辑的任务指令，发送后的执行归 Codex 管理。
+- 新草稿在同一目录里只有一个首条用户消息完全匹配的新会话时，海克斯保存它的 ID。可在卡牌记录内手动关联其他同目录会话。
+
+[App Server 协议](https://learn.chatgpt.com/docs/app-server) · [桌面会话链接](https://learn.chatgpt.com/docs/reference/commands#deep-links)
+
+## 文件巡检的调用顺序
 
 | 阶段 | 方法 | 用途 |
 | --- | --- | --- |

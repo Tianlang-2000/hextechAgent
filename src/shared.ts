@@ -32,6 +32,11 @@ export interface InboxState {
   projects: InboxProject[]; cards: TaskCard[]; candidates: ProjectCandidate[];
   status: 'idle' | 'syncing' | 'waiting' | 'error'; message: string; running: boolean;
   updatedAt?: number; quotaRemaining: number | null; dailyCalls: number;
+  desktopCooldownUntil?: number;
+}
+export interface DesktopCard { id: string; title: string; reason: string; project: string; route: CardRoute }
+export interface DesktopState {
+  cards: DesktopCard[]; projects: { id: string; name: string }[]; expanded: boolean; selecting: boolean; reward: string;
 }
 export interface HextechAPI {
   getReport(id: string): Promise<string>;
@@ -46,5 +51,7 @@ export interface HextechAPI {
   getInbox(): Promise<InboxState>;
   onInbox(callback: (state: InboxState) => void): () => void;
   getInboxThreads(id: string): Promise<ThreadCandidate[]>;
+  getDesktop(): Promise<DesktopState>;
+  onDesktop(callback: (state: DesktopState) => void): () => void;
 }
 declare global { interface Window { hextech?: HextechAPI } }

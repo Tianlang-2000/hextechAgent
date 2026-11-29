@@ -20,7 +20,7 @@ npm run dev
 | `npm start` | 运行已构建版本 |
 | `npm test` | 验证队列、过滤、三方案校验、监听循环、继续深入和额度停止 |
 | `npm run test:desktop` | 运行 Electron 文件巡检演示流程并生成截图 |
-| `npm run test:inbox` | 运行 Electron 卡牌工作台、悬浮窗和交接演示，输出卡牌截图 |
+| `npm run test:inbox` | 验证卡牌工作台、关闭到托盘、横条开合、最多四张、隐藏恢复、选牌动画和冷却 |
 | `npm run check:codex` | 读取本机 Codex 登录和额度状态 |
 | `npm run check:codex -- --analyze` | 对固定示例做一次真实模型验证，会消耗额度 |
 | `npm run package:dir` | 生成 `release/win-unpacked` Windows 应用目录 |

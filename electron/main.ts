@@ -1,12 +1,13 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, screen, shell } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, screen, shell, Tray, type Rectangle } from 'electron'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { mkdirSync, mkdtempSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { AgentEngine } from './engine'
 import { ConnectionManager } from './connection'
-import { TaskInbox } from './inbox'
+import { DESKTOP_COOLDOWN_MS, TaskInbox } from './inbox'
 import { directoryKey, validId } from './inbox-codex'
+import { DesktopCards, type DesktopSurface } from './desktop-cards'
 import type { Settings, AgentState, InboxState } from '../src/shared'
 const dirname = path.dirname(fileURLToPath(import.meta.url))
 let main: BrowserWindow | null = null
@@ -14,6 +15,8 @@ let overlay: BrowserWindow | null = null
 let engine: AgentEngine
 let connection: ConnectionManager
 let inbox: TaskInbox
+let desktop: DesktopCards
+let tray: Tray | undefined
 let quitting = false
 let shownFinding = ''
 const devURL = process.env.VITE_DEV_SERVER_URL
@@ -22,7 +25,7 @@ const inboxSmoke = process.argv.includes('--smoke-inbox')
 const testing = smokeTest || inboxSmoke
 if (process.platform === 'win32') app.setAppUserModelId('com.hextech.agent')
 if (!testing && !app.requestSingleInstanceLock()) app.quit()
-app.on('second-instance',()=>{ if(main?.isMinimized()) main.restore(); main?.show(); main?.focus() })
+app.on('second-instance', showMain)
 if (testing) {
   app.commandLine.appendSwitch('disable-features','CalculateNativeWinOcclusion')
   const results = path.join(process.cwd(),'test-results')
@@ -30,9 +33,24 @@ if (testing) {
   app.setPath('userData', mkdtempSync(path.join(results,'electron-profile-')))
 }
 
-function load(window: BrowserWindow, floating = false) {
-  if (devURL) return window.loadURL(`${devURL}${floating ? '/#overlay' : ''}`)
-  return window.loadFile(path.join(dirname,'../dist/index.html'), { hash: floating ? 'overlay' : '' })
+function load(window: BrowserWindow, surface = '') {
+  if (devURL) return window.loadURL(`${devURL}${surface ? `/#${surface}` : ''}`)
+  return window.loadFile(path.join(dirname,'../dist/index.html'), { hash: surface })
+}
+function iconPath() {
+  return app.isPackaged ? path.join(process.resourcesPath, 'brand/icon.png') : path.join(dirname, '../build/icon.png')
+}
+function webPreferences() {
+  return { preload: path.join(dirname,'preload.mjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, ...(testing ? { backgroundThrottling: false } : {}) }
+}
+function restrictNavigation(window: BrowserWindow) {
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  window.webContents.on('will-navigate', (event,url) => { if (url !== window.webContents.getURL()) event.preventDefault() })
+  if (testing) {
+    // Smoke tests drive the renderer through DOM events; keep desktop input out of their windows.
+    window.setIgnoreMouseEvents(true)
+    window.webContents.on('before-input-event', event => event.preventDefault())
+  }
 }
 function createWindow(floating = false) {
   const area = screen.getPrimaryDisplay().workArea
@@ -42,13 +60,59 @@ function createWindow(floating = false) {
     ...(floating ? { x: Math.max(area.x,area.x + Math.round((area.width-1040)/2)), y: Math.max(area.y,area.y + area.height-680) } : {}),
     frame: false, transparent: floating, backgroundColor: floating ? '#00000000' : '#0c1014',
     alwaysOnTop: floating, skipTaskbar: floating, show: false,
-    icon: app.isPackaged ? path.join(process.resourcesPath, 'brand/icon.png') : path.join(dirname, '../build/icon.png'),
-    webPreferences: { preload: path.join(dirname,'preload.mjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, ...(testing ? {backgroundThrottling:false} : {}) },
+    icon: iconPath(), webPreferences: webPreferences(),
   })
-  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
-  window.webContents.on('will-navigate', (event,url) => { if (url !== window.webContents.getURL()) event.preventDefault() })
-  window.on('close', () => { if (!quitting) { quitting = true; void stopWork().finally(() => app.quit()) } })
+  restrictNavigation(window)
+  window.on('close', event => {
+    if (quitting) return
+    event.preventDefault()
+    window.hide()
+  })
   return window
+}
+function createDesktopWindow(surface: DesktopSurface, bounds: Rectangle) {
+  const window = new BrowserWindow({
+    ...bounds, transparent: true, backgroundColor: '#00000000', frame: false, show: false,
+    alwaysOnTop: true, skipTaskbar: true, resizable: false, movable: false, focusable: surface !== 'reward',
+    hasShadow: false, webPreferences: webPreferences(),
+  })
+  restrictNavigation(window)
+  if (surface === 'reward') window.setIgnoreMouseEvents(true)
+  return window
+}
+function showMain() {
+  if (!main || quitting) return
+  if (main.isMinimized()) main.restore()
+  main.show()
+  main.focus()
+}
+function syncDesktop(state = inbox?.state) {
+  if (!state || !desktop || !main || quitting) return
+  const settings = engine.state.settings
+  desktop.sync(state, settings.experience !== 'legacy' && settings.floating, !main.isVisible() || main.isMinimized())
+}
+function restoreDesktop() {
+  main?.hide()
+  desktop.restore()
+}
+async function quit() {
+  if (quitting) return
+  quitting = true
+  tray?.destroy()
+  connection.close()
+  try { await stopWork() } finally { desktop.dispose(); app.quit() }
+}
+function createTray() {
+  tray = new Tray(nativeImage.createFromPath(iconPath()).resize({ width: 24, height: 24 }))
+  tray.setToolTip('海克斯 Agent')
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: '打开海克斯', click: showMain },
+    { label: '恢复桌面横条', click: restoreDesktop },
+    { label: '隐藏桌面横条', click: () => desktop.hide() },
+    { type: 'separator' },
+    { label: '退出海克斯', click: () => void quit() },
+  ]))
+  tray.on('click', showMain)
 }
 async function stopWork() { await Promise.all([engine.stop(), inbox.stop()]) }
 function showOverlay() {
@@ -56,15 +120,17 @@ function showOverlay() {
   if (!overlay) {
     overlay = createWindow(true)
     overlay.once('ready-to-show', () => overlay?.showInactive())
-    void load(overlay,true)
+    void load(overlay,'overlay')
   } else overlay.showInactive()
 }
 function broadcast(state: AgentState) {
   for (const window of [main,overlay]) if (window && !window.isDestroyed()) window.webContents.send('hextech:state',state)
   if (state.settings.experience !== 'legacy') {
-    if (!state.settings.floating) overlay?.hide()
+    overlay?.hide()
+    syncDesktop()
     return
   }
+  syncDesktop()
   const identifier = `${state.finding?.id || ''}:${state.status}`
   if (state.settings.floating && (state.status === 'choosing' || state.status === 'followup') && identifier !== shownFinding) {
     shownFinding = identifier
@@ -72,15 +138,9 @@ function broadcast(state: AgentState) {
   } else if (!['choosing','executing','followup'].includes(state.status) || !state.settings.floating) overlay?.hide()
 }
 
-let notifiedCards = new Set<string>()
 function broadcastInbox(state: InboxState) {
   for (const window of [main, overlay]) if (window && !window.isDestroyed()) window.webContents.send('hextech:inbox', state)
-  if (!main || engine.state.settings.experience === 'legacy') return
-  const ready = state.cards.filter(card => card.status === 'ready')
-  const unseen = ready.some(card => !notifiedCards.has(card.id))
-  notifiedCards = new Set(ready.map(card => card.id))
-  if (!ready.length || !engine.state.settings.floating) overlay?.hide()
-  else if (unseen) showOverlay()
+  syncDesktop(state)
 }
 
 app.whenReady().then(async () => {
@@ -96,6 +156,8 @@ app.whenReady().then(async () => {
   let saved: Partial<Settings> = {}
   try { saved = JSON.parse(await readFile(path.join(userDir,'settings.json'),'utf8')) } catch { /* First launch. */ }
   engine = new AgentEngine({ ...defaults, ...saved, ...(testing ? { mode: 'demo' as const, experience: smokeTest ? 'legacy' as const : 'inbox' as const, root: demoRoot, floating: true, onboardingDone: false } : {}), allowWrite: false },path.join(userDir,'reports'),broadcast)
+  let clockOffset = 0
+  desktop = new DesktopCards(createDesktopWindow, load, () => Date.now() + clockOffset)
   inbox = new TaskInbox(userDir, () => engine.state.settings, broadcastInbox, async (url, draft) => {
     if (!app.getApplicationNameForProtocol('codex://threads/new')) throw new Error('没有找到可打开会话的 Codex 桌面应用')
     await shell.openExternal(url)
@@ -104,7 +166,6 @@ app.whenReady().then(async () => {
   const legacyRoot = saved.mode === 'codex' && typeof saved.root === 'string' &&
     ![app.getPath('desktop'), demoRoot].some(root => directoryKey(root) === directoryKey(saved.root!)) ? saved.root : undefined
   await inbox.load(legacyRoot)
-  for (const card of inbox.state.cards) if (card.status === 'ready') notifiedCards.add(card.id)
   connection = new ConnectionManager(state => {
     for (const window of [main, overlay]) if (window && !window.isDestroyed()) window.webContents.send('hextech:connection', state)
   }, url => shell.openExternal(url))
@@ -115,6 +176,7 @@ app.whenReady().then(async () => {
   ipcMain.handle('hextech:connection', () => connection.state)
   ipcMain.handle('hextech:state', () => engine.state)
   ipcMain.handle('hextech:inbox', () => inbox.state)
+  ipcMain.handle('hextech:desktop', () => desktop.state)
   ipcMain.handle('hextech:inbox-threads', (_event, id: unknown) => {
     if (!validId(id)) throw new Error('无效卡牌')
     return inbox.threadsForCard(id)
@@ -128,12 +190,31 @@ app.whenReady().then(async () => {
     const result = await dialog.showOpenDialog(main!, { title: '选择要持续巡检的目录', properties: ['openDirectory'] })
     return result.canceled ? null : result.filePaths[0]
   })
-  ipcMain.handle('hextech:action', async (_event,action: string,payload: any) => {
+  ipcMain.handle('hextech:action', async (event,action: string,payload: any) => {
     const requireId = (id: unknown) => {
       if (!validId(id)) throw new Error('无效的项目或卡牌')
       return id
     }
     switch(action) {
+      case 'desktop-toggle':
+        if (desktop.isSender('summon', event.sender.id) || desktop.isSender('deck', event.sender.id)) desktop.toggle()
+        break
+      case 'desktop-hide':
+        if (desktop.isSender('summon', event.sender.id)) desktop.hide()
+        break
+      case 'desktop-select': {
+        if (!desktop.isSender('deck', event.sender.id)) throw new Error('请从桌面卡牌选择')
+        const projectId = payload?.projectId === undefined ? undefined : requireId(payload.projectId)
+        const card = desktop.begin(requireId(payload?.id))
+        try {
+          await inbox.handoff(card.id, card.prompt, projectId, payload?.standalone === true, true)
+          desktop.finish(card.title)
+        } catch (error) {
+          desktop.finish()
+          throw error
+        }
+        break
+      }
       case 'inbox-demo': await inbox.showDemo(); break
       case 'inbox-start': await inbox.start(); break
       case 'inbox-stop': await inbox.stop(); break
@@ -227,37 +308,97 @@ app.whenReady().then(async () => {
       case 'minimize': main?.minimize(); break
       case 'hide-overlay': overlay?.hide(); break
       case 'show-overlay': if (overlay) overlay.show(); break
-      case 'close': quitting = true; connection.close(); await stopWork(); app.quit(); break
+      case 'close': main?.hide(); break
       default: throw new Error('未知操作')
     }
   })
   main = createWindow()
+  createTray()
+  const onVisibilityChange = () => syncDesktop()
+  main.on('show', onVisibilityChange)
+  main.on('hide', onVisibilityChange)
+  main.on('minimize', onVisibilityChange)
+  main.on('restore', onVisibilityChange)
+  screen.on('display-metrics-changed', () => desktop.render())
+  screen.on('display-removed', () => desktop.render())
   main.once('ready-to-show', () => main?.show())
   await load(main)
   if (inboxSmoke) {
     try {
-      const until = Date.now() + 15_000
+      const until = Date.now() + 20_000
       const page = main.webContents
-      const renderFrame = () => page.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))')
-      const waitFor = async (expression: string) => {
-        while (!(await page.executeJavaScript(expression))) {
-          if (Date.now() > until) throw new Error(`Card inbox smoke timed out: ${expression}`)
+      const frame = (window: BrowserWindow) => window.webContents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))')
+      const waitUntil = async (description: string, predicate: () => boolean | Promise<boolean>) => {
+        while (!(await predicate())) {
+          if (Date.now() > until) throw new Error(`Card inbox smoke timed out: ${description}`)
           await new Promise(resolve => setTimeout(resolve, 80))
         }
+      }
+      const waitFor = (expression: string) => waitUntil(expression, () => page.executeJavaScript(expression))
+      const windowFor = (surface: DesktopSurface) => BrowserWindow.getAllWindows().find(window => window.webContents.getURL().endsWith(`#${surface}`))
+      const capture = async (window: BrowserWindow, file: string) => {
+        await frame(window)
+        await writeFile(path.join(process.cwd(), 'test-results', file), (await window.webContents.capturePage()).toPNG())
       }
       await waitFor('Boolean(document.querySelector("[data-testid=welcome-demo]"))')
       await page.executeJavaScript('document.querySelector("[data-testid=welcome-demo]").click()')
       await waitFor('document.querySelectorAll("[data-testid=task-card]").length === 2')
-      await renderFrame()
-      await writeFile(path.join(process.cwd(), 'test-results', 'inbox.png'), (await page.capturePage()).toPNG())
+      await capture(main, 'inbox.png')
       await page.executeJavaScript('document.querySelector("[data-testid=task-edit]").click()')
       await waitFor('document.querySelector("#handoff-draft")?.value.length > 0')
-      await renderFrame()
-      await writeFile(path.join(process.cwd(), 'test-results', 'inbox-handoff.png'), (await page.capturePage()).toPNG())
+      await capture(main, 'inbox-handoff.png')
       await page.executeJavaScript('document.querySelector("[data-testid=task-handoff]").click()')
       await waitFor('document.querySelectorAll("[data-testid=task-card]").length === 1')
       if (!inbox.state.cards.some(card => card.status === 'handed-off' && card.target?.threadId)) throw new Error('Demo did not route the card to the source thread')
-      if (!overlay || overlay.webContents.isDestroyed()) throw new Error('Card overlay was not created')
+      if (windowFor('summon')?.isVisible()) throw new Error('Desktop bar should stay hidden while the dashboard is visible')
+      for (const title of ['整理项目说明', '复查最近的测试结果', '补写一份发布摘要', '归档本周的工作笔记']) await inbox.addStandalone(title)
+      await page.executeJavaScript('document.querySelector(".close-window").click()')
+      await waitUntil('close to tray', () => !main!.isVisible() && !tray!.isDestroyed() && Boolean(windowFor('summon')?.isVisible()))
+      const summon = windowFor('summon')!
+      const clickBar = () => summon.webContents.executeJavaScript('document.querySelector("[data-testid=summon-bar]").click()')
+      if (windowFor('deck')?.isVisible()) throw new Error('The bar opened cards without a click')
+      await capture(summon, 'desktop-card-bar.png')
+      await clickBar()
+      await waitUntil('render four cards', async () => {
+        const deck = windowFor('deck')
+        return Boolean(deck?.isVisible() && await deck.webContents.executeJavaScript('document.querySelectorAll("[data-testid=desktop-card]").length === 4'))
+      })
+      const deck = windowFor('deck')!
+      await deck.webContents.executeJavaScript('Promise.all(document.getAnimations().map(animation => animation.finished.catch(() => {})))')
+      await capture(deck, 'desktop-card-deck.png')
+      await clickBar()
+      await waitUntil('collapse while retaining bar', () => !deck.isVisible() && summon.isVisible())
+      await clickBar()
+      await waitUntil('expand before hiding', () => deck.isVisible())
+      await summon.webContents.executeJavaScript('document.querySelector("[data-testid=summon-bar]").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, button: 2 }))')
+      await waitUntil('right click hides both surfaces', () => !summon.isVisible() && !deck.isVisible())
+      restoreDesktop()
+      await waitUntil('restore via tray command', () => summon.isVisible() && !deck.isVisible())
+      await clickBar()
+      await waitUntil('reopen cards', () => deck.isVisible())
+      await deck.webContents.executeJavaScript('document.querySelector("[data-testid=desktop-card]").click()')
+      await waitUntil('select and animate', async () => {
+        const reward = windowFor('reward')
+        return Boolean(!summon.isVisible() && !deck.isVisible() && reward?.isVisible() &&
+          await reward.webContents.executeJavaScript('Boolean(document.querySelector("[data-testid=desktop-reward]"))'))
+      })
+      await capture(windowFor('reward')!, 'desktop-card-reward.png')
+      const deadline = inbox.state.desktopCooldownUntil!
+      const chosen = inbox.state.cards.find(card => card.status === 'handed-off' && card.route === 'standalone')
+      if (!chosen || deadline !== chosen.updatedAt + DESKTOP_COOLDOWN_MS) throw new Error('Desktop selection did not start a ten-minute cooldown')
+      await waitUntil('reward animation disappears', () => !windowFor('reward')?.isVisible())
+      clockOffset = deadline - Date.now() - 5000
+      desktop.render()
+      if (summon.isVisible()) throw new Error('The bar returned before the cooldown finished')
+      clockOffset = deadline - Date.now() - 120
+      desktop.render()
+      await waitUntil('timer brings back the collapsed bar', () => summon.isVisible() && !deck.isVisible())
+      for (const card of inbox.state.cards.filter(item => item.status === 'ready')) await inbox.disposition(card.id, 'dismissed')
+      await waitUntil('no cards leaves desktop clear', () => !summon.isVisible() && !deck.isVisible())
+      await inbox.addStandalone('整理新的交付事项')
+      await waitUntil('new work wakes the bar', () => summon.isVisible() && !deck.isVisible())
+      tray!.emit('click')
+      await waitUntil('restore dashboard from tray', () => main!.isVisible() && !summon.isVisible())
       quitting = true
       await stopWork()
       app.exit(0)
@@ -336,5 +477,10 @@ app.whenReady().then(async () => {
     } catch(error) { console.error(error); quitting = true; await engine.stop(); app.exit(1) }
   }
 }).catch(error => { console.error(error); app.exit(1) })
-app.on('window-all-closed', () => app.quit())
-app.on('before-quit', () => { quitting = true; connection?.close(); if (engine && inbox) void stopWork() })
+app.on('before-quit', () => {
+  quitting = true
+  desktop?.dispose()
+  if (tray && !tray.isDestroyed()) tray.destroy()
+  connection?.close()
+  if (engine && inbox) void stopWork()
+})

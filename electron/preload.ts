@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { AgentState, ConnectionState, HextechAPI, InboxState, ModelCatalog } from '../src/shared'
+import type { AgentState, ConnectionState, DesktopState, HextechAPI, InboxState, ModelCatalog } from '../src/shared'
 const api: HextechAPI = {
   getReport: id => ipcRenderer.invoke('hextech:report',id),
   getModels: () => ipcRenderer.invoke('hextech:models'),
@@ -16,6 +16,12 @@ const api: HextechAPI = {
   },
   getState: () => ipcRenderer.invoke('hextech:state'),
   getInbox: () => ipcRenderer.invoke('hextech:inbox'),
+  getDesktop: () => ipcRenderer.invoke('hextech:desktop'),
+  onDesktop: callback => {
+    const listener = (_event: unknown, state: DesktopState) => callback(state)
+    ipcRenderer.on('hextech:desktop', listener)
+    return () => ipcRenderer.removeListener('hextech:desktop', listener)
+  },
   getInboxThreads: id => ipcRenderer.invoke('hextech:inbox-threads', id),
   onInbox: callback => {
     const listener = (_event: unknown, state: InboxState) => callback(state)

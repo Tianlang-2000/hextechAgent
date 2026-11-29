@@ -6,7 +6,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { CodexClient } from '../electron/codex'
 import { parseReview, readExcerpts } from '../electron/inbox-codex'
-import { TaskInbox } from '../electron/inbox'
+import { DESKTOP_COOLDOWN_MS, TaskInbox } from '../electron/inbox'
 import type { Settings } from '../src/shared'
 
 const sourceId = randomUUID()
@@ -97,10 +97,14 @@ test('syncs changed project chats, hands off to the original thread, and persist
   await inbox.handoff(card.id, card.prompt)
   assert.equal(opened.at(-1)?.url, `codex://threads/${sourceId}`)
   assert.equal(opened.at(-1)?.draft, card.prompt)
+  assert.equal(inbox.state.desktopCooldownUntil, undefined)
 
   await inbox.addStandalone('Draft a release note')
   const solo = inbox.state.cards.find(item => !item.projectId)!
-  await inbox.handoff(solo.id, solo.prompt)
+  await inbox.handoff(solo.id, solo.prompt, undefined, false, true)
+  const desktopSelection = inbox.state.cards.find(item => item.id === solo.id)!
+  assert.equal(inbox.state.desktopCooldownUntil, desktopSelection.updatedAt + 10 * 60_000)
+  assert.equal(DESKTOP_COOLDOWN_MS, 10 * 60_000)
   const url = new URL(opened.at(-1)!.url)
   const directory = url.searchParams.get('path')!
   assert.equal(url.searchParams.get('prompt'), solo.prompt)
@@ -115,6 +119,7 @@ test('syncs changed project chats, hands off to the original thread, and persist
   assert.equal(restored.state.projects[0]?.notes, 'Windows launch first')
   assert.equal(restored.state.cards.find(item => item.id === card.id)?.status, 'handed-off')
   assert.equal(restored.state.cards.find(item => item.id === solo.id)?.target?.threadId, newId)
+  assert.equal(restored.state.desktopCooldownUntil, desktopSelection.updatedAt + DESKTOP_COOLDOWN_MS)
   fake.threads[0].updatedAt++
   await restored.sync()
   assert.equal(restored.state.cards.length, 2)

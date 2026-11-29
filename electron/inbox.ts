@@ -11,7 +11,9 @@ interface InboxFile {
   cards: TaskCard[]
   reviewed: Record<string, number>
   usage: { day: string; calls: number }
+  desktopCooldownUntil?: number
 }
+export const DESKTOP_COOLDOWN_MS = 10 * 60_000
 
 const emptyFile = (): InboxFile => ({ version: 1, projects: [], cards: [], reviewed: {}, usage: { day: '', calls: 0 } })
 const day = () => new Date().toLocaleDateString('en-CA')
@@ -72,7 +74,7 @@ export class TaskInbox {
 
   get state(): InboxState {
     const demo = this.settings().mode === 'demo'
-    const { projects, cards, usage } = demo ? this.demo : this.data
+    const { projects, cards, usage, desktopCooldownUntil } = demo ? this.demo : this.data
     return structuredClone({
       ...this.details, projects: projects.filter(project => !project.inactive), cards: cards.map(card => {
         const { draft: _draft, ...target } = card.target ?? {}
@@ -82,6 +84,7 @@ export class TaskInbox {
         }
       }).sort((a, b) => b.updatedAt - a.updatedAt),
       dailyCalls: usage.day === day() ? usage.calls : 0,
+      desktopCooldownUntil,
     })
   }
 
@@ -229,8 +232,8 @@ export class TaskInbox {
     await this.openCodex(codexLink({ cwd: '', threadId: card.source.threadId }, ''))
   }
 
-  async handoff(id: string, prompt: string, projectId?: string, standalone = false) {
-    if (this.launching.has(id)) return
+  async handoff(id: string, prompt: string, projectId?: string, standalone = false, fromDesktop = false) {
+    if (this.launching.has(id)) throw new Error('卡牌正在交接')
     const demo = this.settings().mode === 'demo'
     const data = demo ? this.demo : this.data
     const card = this.requireCard(data, id)
@@ -275,6 +278,7 @@ export class TaskInbox {
         selected.snoozedUntil = undefined
         selected.target = { ...target!, draft, openedAt: target!.openedAt ?? Date.now() }
         selected.updatedAt = Date.now()
+        if (fromDesktop) current.desktopCooldownUntil = selected.updatedAt + DESKTOP_COOLDOWN_MS
       })
     } finally {
       this.launching.delete(id)

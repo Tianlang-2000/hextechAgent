@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import type { InboxProject, InboxState, Settings, TaskCard } from '../src/shared'
+import type { CardCommit, CardWorkspace, GitCardAction, GitPreview, InboxProject, InboxState, Settings, TaskCard } from '../src/shared'
 import { CodexClient } from './codex'
 import { codexLink, directoryKey, firstUserMessage, listLocalThreads, parseReview, readExcerpts, reviewPrompt, reviewSchema, type LocalThread } from './inbox-codex'
+import { commitCandidates, executePreview, gitAncestor, gitHead, GitPreviewChanged, gitWorkspace, previewGit, projectWorkspaces, recoverGit, taskWorktree, verifyCardCommit } from './inbox-git'
+import { checkThreadIdle, writeUndoHistory } from './inbox-history'
 
 interface InboxFile {
   version: 1
@@ -37,6 +39,9 @@ export class TaskInbox {
   private active?: { controller: AbortController; client: CodexClient }
   private current?: Promise<void>
   private launching = new Set<string>()
+  private repositoriesBusy = new Set<string>()
+  private gitOperations = new Set<Promise<unknown>>()
+  private gitPreviews = new Map<string, GitPreview>()
   private quotaBlocked = false
   private details: Omit<InboxState, 'projects' | 'cards' | 'dailyCalls'> = {
     candidates: [], status: 'idle', message: '', running: false, quotaRemaining: null,
@@ -156,7 +161,11 @@ export class TaskInbox {
     try {
       await client.connect(this.settings().executable, { allowSignedOut: true })
       const threads = await listLocalThreads(client, undefined, 4)
-      const roots = await Promise.all([...new Set(threads.map(thread => thread.cwd))].map(root => existingDirectory(root).catch(() => '')))
+      const roots = await Promise.all([...new Set(threads.map(thread => thread.cwd))].map(async directory => {
+        const root = await existingDirectory(directory).catch(() => '')
+        if (!root) return ''
+        return (await projectWorkspaces(root).catch(() => [root]))[0]
+      }))
       const registered = new Set(this.data.projects.filter(project => !project.inactive).map(project => directoryKey(project.root)))
       const candidates = new Map<string, InboxState['candidates'][number]>()
       for (const root of roots) {
@@ -206,11 +215,12 @@ export class TaskInbox {
     })
   }
 
-  async addStandalone(prompt: string) {
+  async addTask(prompt: string, projectId?: string) {
     const text = prompt.trim().slice(0, 400)
     if (!text) throw new Error('请输入要做的事')
     await this.commit(this.settings().mode === 'demo', data => {
-      data.cards.push({ id: randomUUID(), projectId: null, title: text.split('\n')[0].slice(0, 80), reason: '', prompt: text, route: 'standalone', status: 'ready', updatedAt: Date.now() })
+      if (projectId && !data.projects.some(project => project.id === projectId && !project.inactive)) throw new Error('项目已移出同步')
+      data.cards.push({ id: randomUUID(), projectId: projectId ?? null, title: text.split('\n')[0].slice(0, 80), reason: '', prompt: text, route: projectId ? 'project' : 'standalone', status: 'ready', updatedAt: Date.now() })
     })
   }
 
@@ -218,6 +228,7 @@ export class TaskInbox {
     await this.commit(this.settings().mode === 'demo', data => {
       if (this.launching.has(id)) throw new Error('卡牌正在交接')
       const card = this.requireCard(data, id)
+      if (status === 'ready' && card.git) throw new Error('这张卡保留 Git 记录，请新建任务继续工作')
       card.status = status
       card.snoozedUntil = status === 'later' ? Date.now() + 60 * 60 * 1000 : undefined
       card.updatedAt = Date.now()
@@ -232,7 +243,14 @@ export class TaskInbox {
     await this.openCodex(codexLink({ cwd: '', threadId: card.source.threadId }, ''))
   }
 
-  async handoff(id: string, prompt: string, projectId?: string, standalone = false, fromDesktop = false) {
+  async openTarget(id: string) {
+    if (this.settings().mode === 'demo') return
+    const target = this.requireCard(this.data, id).target
+    if (!target?.threadId) throw new Error('尚未关联执行会话')
+    await this.openCodex(codexLink({ cwd: target.cwd, threadId: target.threadId }, ''))
+  }
+
+  async handoff(id: string, prompt: string, projectId?: string, standalone = false, fromDesktop = false, direct = false) {
     if (this.launching.has(id)) throw new Error('卡牌正在交接')
     const demo = this.settings().mode === 'demo'
     const data = demo ? this.demo : this.data
@@ -253,21 +271,30 @@ export class TaskInbox {
           if (!demo) await mkdir(cwd, { recursive: true })
           target = { cwd }
         } else {
-          target = { cwd: project!.root, threadId: route === 'continue' ? card.source?.threadId : undefined }
+          const projectRoot = project!.root
+          const workspace = demo ? null : await gitWorkspace(projectRoot)
+          const createWorktree = workspace && route === 'project' && !direct
+          const cwd = createWorktree ? await taskWorktree(projectRoot, workspace, this.home, id) : projectRoot
+          target = { cwd, threadId: route === 'continue' ? card.source?.threadId : undefined,
+            workspace: workspace ? {
+              projectRoot, repository: workspace.repository, prefix: workspace.prefix,
+              base: createWorktree ? await gitHead(cwd) : undefined,
+            } : undefined }
         }
       }
       if (!demo) {
-        await existingDirectory(target.cwd)
         if (target.threadId) {
           const client = this.createClient()
           try {
             await client.connect(this.settings().executable, { allowSignedOut: true })
             const { thread } = await client.request('thread/read', { threadId: target.threadId, includeTurns: false })
-            if (!thread?.cwd || directoryKey(thread.cwd) !== directoryKey(target.cwd)) throw new Error('来源会话的工作目录已变化，请重新选择工作位置')
+            if (typeof thread?.cwd !== 'string' || !(await this.matchesTarget(target, thread.cwd))) throw new Error('来源会话已离开此项目工作区，请重新确认工作位置')
+            target = { ...target, cwd: await existingDirectory(thread.cwd) }
           } finally {
             client.close()
           }
         }
+        await existingDirectory(target.cwd)
         target = { ...target, openedAt: target.openedAt ?? Date.now() }
         await this.openCodex(codexLink(target, draft), draft)
       }
@@ -285,28 +312,211 @@ export class TaskInbox {
     }
   }
 
+  private async matchesTarget(target: NonNullable<TaskCard['target']>, cwd: string) {
+    if (directoryKey(target.cwd) === directoryKey(cwd) && !target.workspace) return true
+    const expected = target.workspace ?? await this.workspaceAt(target.cwd)
+    const current = expected && await gitWorkspace(cwd).catch(() => null)
+    return Boolean(expected && current && directoryKey(current.repository) === directoryKey(expected.repository) &&
+      current.prefix.startsWith(expected.prefix))
+  }
+
+  private async workspaceAt(projectRoot: string): Promise<CardWorkspace | undefined> {
+    const workspace = await gitWorkspace(projectRoot)
+    return workspace ? { projectRoot, repository: workspace.repository, prefix: workspace.prefix } : undefined
+  }
+
   async threadsForCard(id: string) {
     if (this.settings().mode === 'demo') return []
     const card = this.requireCard(this.data, id)
-    if (card.status !== 'handed-off' || !card.target) throw new Error('请先交接卡牌')
+    if (!card.target || !['handed-off', 'resolved'].includes(card.status)) throw new Error('请先交接卡牌')
     const client = this.createClient()
     try {
       await client.connect(this.settings().executable, { allowSignedOut: true })
-      const threads = await listLocalThreads(client, card.target.cwd, 2)
-      return threads.filter(thread => directoryKey(thread.cwd) === directoryKey(card.target!.cwd))
-        .map(({ id, name, updatedAt }) => ({ id, name, updatedAt }))
+      const locations = await projectWorkspaces(card.target.workspace?.projectRoot ?? card.target.cwd)
+      const threads = await listLocalThreads(client, [...new Set([card.target.cwd, ...locations])], 2)
+      const candidates = await Promise.all(threads.map(async thread => await this.matchesTarget(card.target!, thread.cwd) ? thread : null))
+      return candidates.flatMap(thread => thread ? [{ id: thread.id, name: thread.name, updatedAt: thread.updatedAt, cwd: thread.cwd }] : [])
     } finally {
       client.close()
     }
   }
 
   async bindThread(id: string, threadId: string) {
-    if (!(await this.threadsForCard(id)).some(thread => thread.id === threadId)) throw new Error('请从工作目录的会话列表选择')
+    const choice = (await this.threadsForCard(id)).find(thread => thread.id === threadId)
+    if (!choice?.cwd) throw new Error('请从项目工作区的会话列表选择')
+    const snapshot = this.requireCard(this.data, id)
+    const workspace = snapshot.target!.workspace ?? await this.workspaceAt(snapshot.target!.cwd)
     await this.commit(false, data => {
       const card = this.requireCard(data, id)
-      if (card.status !== 'handed-off' || !card.target) throw new Error('卡牌位置已变化，请重试')
-      card.target.threadId = threadId
+      if (!['handed-off', 'resolved'].includes(card.status) || !card.target || card.target.threadId || card.target.cwd !== snapshot.target!.cwd) throw new Error('卡牌位置已变化，请重试')
+      card.target = { ...card.target, threadId, cwd: choice.cwd!, workspace }
     })
+  }
+
+  private async gitContext(id: string) {
+    if (this.settings().mode === 'demo') throw new Error('Git 操作需要真实项目')
+    if (this.fileError) throw this.fileError
+    const card = this.requireCard(this.data, id)
+    if (!card.target?.threadId) throw new Error('先把卡牌关联到执行它的 Codex 会话')
+    let projectRoot = card.target.workspace?.projectRoot ?? card.target.cwd
+    let scope = await gitWorkspace(projectRoot)
+    if (!scope || (card.target.workspace && directoryKey(card.target.workspace.repository) !== directoryKey(scope.repository))) throw new Error('原 Git 仓库已不可用')
+    if (!card.target.workspace) {
+      const registered = this.data.projects.find(item => item.id === card.projectId)
+      const project = registered && await gitWorkspace(registered.root).catch(() => null)
+      if (registered && project && directoryKey(project.repository) === directoryKey(scope.repository) && scope.prefix.startsWith(project.prefix)) {
+        projectRoot = registered.root
+        scope = project
+      }
+    }
+    return { card, projectRoot, scope, target: card.target }
+  }
+
+  async cardCommits(id: string) {
+    const { scope, projectRoot, target } = await this.gitContext(id)
+    const locations = [...new Map([target.cwd, projectRoot].map(cwd => [directoryKey(cwd), cwd])).values()]
+    const commits = new Map<string, CardCommit>()
+    // Prefer the project's checkout when the same commit is already there.
+    for (const cwd of locations) {
+      const location = await gitWorkspace(cwd).catch(() => null)
+      if (!location || directoryKey(location.repository) !== directoryKey(scope.repository)) continue
+      for (const commit of await commitCandidates(cwd, target.workspace?.base).catch(() => [])) commits.set(commit.sha, commit)
+    }
+    return [...commits.values()]
+  }
+
+  async bindCommit(id: string, sha: string, cwd: string) {
+    const option = (await this.cardCommits(id)).find(commit => commit.sha === sha && commit.cwd === cwd)
+    if (!option) throw new Error('请从项目和任务工作区的提交列表选择')
+    const { card, scope, projectRoot, target } = await this.gitContext(id)
+    const original = await verifyCardCommit(option.cwd, scope, option.sha)
+    const applied = await gitAncestor(projectRoot, original.sha) ? { ...original, cwd: projectRoot } : undefined
+    await this.commit(false, data => {
+      const selected = this.requireCard(data, id)
+      if (this.launching.has(id) || selected.git || selected.target?.threadId !== target.threadId) throw new Error('这张卡已关联提交或会话已变化')
+      if (data.cards.some(item => item.id !== card.id && item.git?.original.sha === sha &&
+        directoryKey(item.target?.workspace?.repository ?? item.git.original.cwd) === directoryKey(scope.repository))) {
+        throw new Error('此提交已关联另一张卡牌')
+      }
+      selected.target!.workspace = { projectRoot, repository: scope.repository, prefix: scope.prefix, base: target.workspace?.base }
+      selected.git = { original, applied }
+    })
+  }
+
+  async previewCardGit(id: string, kind: GitCardAction) {
+    this.gitPreviews.delete(id)
+    const { card, projectRoot, scope } = await this.gitContext(id)
+    if (!card.git || card.git.pending || card.git.undo) throw new Error('这张卡当前没有可操作的提交')
+    if (kind === 'apply' && card.git.applied) throw new Error('改动已经纳入项目')
+    const source = card.git.applied ?? card.git.original
+    const preview = await previewGit(kind, kind === 'apply' ? projectRoot : source.cwd, scope, source.sha)
+    if (!preview.blocked) {
+      preview.confirmation = randomUUID()
+      this.gitPreviews.set(id, preview)
+    }
+    return preview
+  }
+
+  private async withGitOperation<T>(id: string, run: (context: Awaited<ReturnType<TaskInbox['gitContext']>>) => Promise<T>) {
+    const context = await this.gitContext(id)
+    const key = directoryKey(context.scope.repository)
+    if (this.repositoriesBusy.has(key) || this.launching.has(id)) throw new Error('此仓库正在处理另一项海克斯操作')
+    this.repositoriesBusy.add(key)
+    this.launching.add(id)
+    const operation = run(context)
+    this.gitOperations.add(operation)
+    try { return await operation }
+    finally {
+      this.gitOperations.delete(operation)
+      this.repositoriesBusy.delete(key)
+      this.launching.delete(id)
+    }
+  }
+
+  async confirmCardGit(id: string, confirmation: string) {
+    const preview = this.gitPreviews.get(id)
+    if (!preview || preview.confirmation !== confirmation) throw new Error('预览已失效，请重新打开')
+    this.gitPreviews.delete(id)
+    await this.withGitOperation(id, async ({ card, scope, target }) => {
+      if (!card.git || card.git.pending || card.git.undo) throw new Error('卡牌的 Git 状态已变化，请重新预览')
+      const client = this.createClient()
+      try {
+        await client.connect(this.settings().executable, { allowSignedOut: true })
+        const threadCwd = await checkThreadIdle(client, target.threadId!)
+        if (!(await this.matchesTarget(target, threadCwd))) throw new Error('原 Codex 会话已经离开此仓库')
+        await this.commit(false, data => {
+          const selected = this.requireCard(data, id)
+          if (selected.git?.pending || selected.git?.undo || !selected.git) throw new Error('卡牌的 Git 状态已变化')
+          selected.git.pending = { ...preview, confirmation: undefined }
+          selected.target!.cwd = threadCwd
+        })
+        let failure: unknown
+        try { await executePreview(preview, scope) } catch (error) {
+          if (error instanceof GitPreviewChanged) {
+            await this.commit(false, data => { this.requireCard(data, id).git!.pending = undefined })
+            throw error
+          }
+          failure = error
+        }
+        const recovered = await this.storeGitOutcome(id, scope)
+        if (!recovered) throw failure ?? new Error('Git 操作没有生成新提交，请重新预览')
+        if (preview.kind === 'undo') await this.syncHistory(id, client)
+      } finally { client.close() }
+    })
+  }
+
+  private async storeGitOutcome(id: string, scope: { repository: string; prefix: string }) {
+    const card = this.requireCard(this.data, id)
+    const pending = card.git?.pending
+    if (!pending || !card.target?.threadId) throw new Error('没有待核对的 Git 操作')
+    const result = await recoverGit(pending, scope)
+    await this.commit(false, data => {
+      const selected = this.requireCard(data, id)
+      if (!selected.git || !selected.target?.threadId) throw new Error('卡牌 Git 记录不完整')
+      if (result && pending.kind === 'apply') selected.git.applied = result
+      if (result && pending.kind === 'undo') {
+        selected.git.undo = { ...result, source: pending.source, threadId: selected.target.threadId, threadCwd: selected.target.cwd, history: 'pending' }
+        selected.status = 'resolved'
+      }
+      selected.git.pending = undefined
+      selected.updatedAt = Date.now()
+    })
+    return result
+  }
+
+  async recoverCardGit(id: string) {
+    await this.withGitOperation(id, async ({ scope }) => { await this.storeGitOutcome(id, scope) })
+  }
+
+  async retryCardHistory(id: string) {
+    await this.withGitOperation(id, async () => {
+      const client = this.createClient()
+      try {
+        await client.connect(this.settings().executable, { allowSignedOut: true })
+        await this.syncHistory(id, client)
+      } finally { client.close() }
+    })
+  }
+
+  private async syncHistory(id: string, client: CodexClient) {
+    const card = this.requireCard(this.data, id)
+    const undo = card.git?.undo
+    if (!undo || !card.target) throw new Error('卡牌没有可同步的撤销记录')
+    if (undo.history === 'synced') return
+    try {
+      const cwd = await checkThreadIdle(client, undo.threadId)
+      if (!(await this.matchesTarget(card.target, cwd))) throw new Error('原 Codex 会话已经离开此仓库')
+      await writeUndoHistory(client, undo.threadId, undo.sha)
+      await this.commit(false, data => {
+        const operation = this.requireCard(data, id).git?.undo
+        if (operation?.sha === undo.sha && operation.threadId === undo.threadId) {
+          operation.threadCwd = cwd
+          operation.history = 'synced'
+        }
+      })
+    } catch (error) {
+      throw new Error(`代码已撤销，记录待同步：${(error as Error).message}`)
+    }
   }
 
   resetMode() {
@@ -332,6 +542,7 @@ export class TaskInbox {
     this.details.message = ''
     this.publish()
     await this.current
+    await Promise.allSettled(this.gitOperations)
     await this.writes
   }
 
@@ -360,9 +571,11 @@ export class TaskInbox {
     let inspected = 0
     let newCards = 0
     try {
+      const projects = this.data.projects.filter(project => !project.inactive)
+      const locations = await Promise.all(projects.map(project => projectWorkspaces(project.root).catch(() => [project.root])))
       const roots = [...new Set([
-        ...this.data.projects.filter(project => !project.inactive).map(project => project.root),
-        ...this.data.cards.flatMap(card => card.status === 'handed-off' && card.target && !card.target.threadId ? [card.target.cwd] : []),
+        ...locations.flat(),
+        ...this.data.cards.flatMap(card => ['handed-off', 'resolved'].includes(card.status) && card.target && !card.target.threadId ? [card.target.cwd] : []),
       ])]
       if (!roots.length) { this.details.message = '添加一个 Codex 项目目录后即可同步'; return }
       const analysisRoot = path.join(this.home, 'card-analysis')
@@ -390,11 +603,10 @@ export class TaskInbox {
         mcp_servers: Object.fromEntries(Object.keys(configuration?.config?.mcp_servers ?? {}).map(name => [name, { enabled: false }])),
       }
       // Give each project its newest changed chat before processing additional chats.
-      const projects = this.data.projects.filter(project => !project.inactive)
       const models = settings.model ? [] : await client.listModels()
       const model = settings.model || models.find(item => item.isDefault)?.model || models[0]?.model
       const cutoff = Math.floor(Date.now() / 1000) - 21 * 86400
-      const groups = projects.map(project => threads.filter(thread => directoryKey(thread.cwd) === directoryKey(project.root) &&
+      const groups = locations.map(paths => new Set(paths.map(directoryKey))).map(paths => threads.filter(thread => paths.has(directoryKey(thread.cwd)) &&
         !thread.active && thread.updatedAt >= cutoff && (this.data.reviewed[thread.id] ?? 0) < thread.updatedAt))
       const maxJobs = 6
       for (let index = 0; index < maxJobs && inspected < maxJobs; index++) {
@@ -481,7 +693,7 @@ export class TaskInbox {
   }
 
   private async reconcileDrafts(client: CodexClient, threads: LocalThread[], check: () => void) {
-    const pending = this.data.cards.filter(card => card.status === 'handed-off' && card.target?.openedAt && !card.target.threadId && card.target.draft)
+    const pending = this.data.cards.filter(card => ['handed-off', 'resolved'].includes(card.status) && card.target?.openedAt && !card.target.threadId && card.target.draft)
     if (!pending.length) return
     const known = new Set(this.data.cards.map(card => card.target?.threadId).filter(Boolean))
     const matches = new Map<string, string[]>()
@@ -500,7 +712,7 @@ export class TaskInbox {
     if ([...matches.values()].some(ids => ids.length === 1)) await this.commit(false, data => {
       for (const [id, ids] of matches) {
         const card = data.cards.find(item => item.id === id)
-        if (ids.length === 1 && card?.status === 'handed-off' && card.target && !card.target.threadId) card.target.threadId = ids[0]
+        if (ids.length === 1 && card?.target && ['handed-off', 'resolved'].includes(card.status) && !card.target.threadId) card.target.threadId = ids[0]
       }
     })
   }

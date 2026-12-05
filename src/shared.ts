@@ -20,14 +20,26 @@ export interface CardSource {
   threadId: string; turnId: string; threadName: string; quote: string; updatedAt: number
 }
 export interface TaskChoice { label: string; prompt: string }
+export interface CardWorkspace { projectRoot: string; repository: string; prefix: string; base?: string }
+export interface CardCommit { cwd: string; sha: string; title: string }
+export type GitCardAction = 'apply' | 'undo'
+export interface GitPreview {
+  kind: GitCardAction; cwd: string; branch: string; before: string; source: string; tree: string;
+  files: string[]; conflicts: string[]; blocked?: string; confirmation?: string;
+}
+export interface CardGit {
+  original: CardCommit; applied?: CardCommit; pending?: GitPreview;
+  undo?: CardCommit & { source: string; threadId: string; threadCwd: string; history: 'pending' | 'synced' };
+}
 export interface TaskCard {
   id: string; projectId: string | null; title: string; reason: string; prompt: string;
   choices?: TaskChoice[];
   source?: CardSource; route: CardRoute; status: 'ready' | 'later' | 'dismissed' | 'handed-off' | 'resolved';
-  updatedAt: number; snoozedUntil?: number; target?: { cwd: string; threadId?: string; openedAt?: number; draft?: string };
+  updatedAt: number; snoozedUntil?: number; target?: { cwd: string; threadId?: string; openedAt?: number; draft?: string; workspace?: CardWorkspace };
+  git?: CardGit;
 }
 export interface ProjectCandidate { root: string; name: string }
-export interface ThreadCandidate { id: string; name: string; updatedAt: number }
+export interface ThreadCandidate { id: string; name: string; updatedAt: number; cwd?: string }
 export interface InboxState {
   projects: InboxProject[]; cards: TaskCard[]; candidates: ProjectCandidate[];
   status: 'idle' | 'syncing' | 'waiting' | 'error'; message: string; running: boolean;
@@ -51,6 +63,8 @@ export interface HextechAPI {
   getInbox(): Promise<InboxState>;
   onInbox(callback: (state: InboxState) => void): () => void;
   getInboxThreads(id: string): Promise<ThreadCandidate[]>;
+  getCardCommits(id: string): Promise<CardCommit[]>;
+  previewCardGit(id: string, kind: GitCardAction): Promise<GitPreview>;
   getDesktop(): Promise<DesktopState>;
   onDesktop(callback: (state: DesktopState) => void): () => void;
 }

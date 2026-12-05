@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { promisify } from 'node:util'
 import { CodexClient } from '../electron/codex'
 import { parseReview, readExcerpts } from '../electron/inbox-codex'
 import { DESKTOP_COOLDOWN_MS, TaskInbox } from '../electron/inbox'
+import { gitWorkspace, previewGit } from '../electron/inbox-git'
 import type { Settings } from '../src/shared'
 
 const sourceId = randomUUID()
@@ -23,14 +26,24 @@ class FakeCodex extends CodexClient {
   route = 'continue'
   threads: { id: string; cwd: string; createdAt: number; updatedAt: number; status?: { type: string } }[] = []
   firstMessage = ''
+  history: { threadId: string; item: object }[] = []
+  failHistoryOnce = false
   async connect() { return { type: 'chatgpt' } }
   async listModels() { return [] }
   async request(method: string, params?: any) {
     if (method === 'thread/list') return { data: this.threads.filter(thread => !params.cwd || [params.cwd].flat().includes(thread.cwd)) }
     if (method === 'thread/read') return { thread: this.threads.find(thread => thread.id === params.threadId) }
-    if (method === 'thread/turns/list') return { data: [{ status: 'completed', id: 'turn-1', items: params.threadId === newId
+    if (method === 'thread/turns/list') return { data: [...this.history.filter(entry => entry.threadId === params.threadId).map(entry => ({ status: 'completed', items: [entry.item] })), { status: 'completed', id: 'turn-1', items: params.threadId === newId
       ? [{ type: 'userMessage', content: [{ type: 'text', text: this.firstMessage }] }]
       : [sourceMessage] }] }
+    if (method === 'thread/resume') return { thread: this.threads.find(thread => thread.id === params.threadId) }
+    if (method === 'thread/shellCommand') {
+      this.history.push({ threadId: params.threadId, item: {
+        type: 'commandExecution', command: params.command, exitCode: 0, aggregatedOutput: params.command.split(' ').at(-1),
+      } })
+      if (this.failHistoryOnce) { this.failHistoryOnce = false; throw new Error('transport disconnected after writing') }
+      return {}
+    }
     if (method === 'config/read') return { config: { mcp_servers: { sample: {} } } }
     if (method === 'account/rateLimits/read') return {}
     throw new Error(`Unexpected RPC: ${method}`)
@@ -66,6 +79,96 @@ test('uses complete chat messages and checks every evidence quote against its ex
   assert.deepEqual(parseReview(JSON.stringify(decision), excerpts.slice(1)).suggestions[0].choices, decision.suggestions[0].choices)
 })
 
+test('runs a card in its own worktree, applies and undoes just its commit, and reconciles history without repeating Git', async t => {
+  const temporary = await mkdtemp(path.join(os.tmpdir(), 'hextech-git-inbox-'))
+  t.after(() => rm(temporary, { recursive: true, force: true }))
+  const project = path.join(temporary, 'project')
+  const home = path.join(temporary, 'app')
+  await mkdir(project)
+  const git = async (cwd: string, ...args: string[]) => (await promisify(execFile)('git', args, { cwd, windowsHide: true })).stdout.trim()
+  await git(project, 'init', '-b', 'main')
+  await git(project, 'config', 'user.name', 'Hextech Test')
+  await git(project, 'config', 'user.email', 'hextech@example.invalid')
+  await git(project, 'config', 'core.autocrlf', 'false')
+  await writeFile(path.join(project, 'feature.txt'), 'before\n')
+  await git(project, 'add', 'feature.txt')
+  await git(project, 'commit', '-m', 'Baseline')
+  const before = await git(project, 'rev-parse', 'HEAD')
+  const nativeWorktree = path.join(temporary, 'native-worktree')
+  await git(project, 'worktree', 'add', '-b', 'native-task', nativeWorktree)
+  const settings: Settings = { mode: 'codex', root: '', executable: '', model: '', allowWrite: false, floating: false }
+  const fake = new FakeCodex()
+  fake.route = 'project'
+  const cwd = await realpath(project)
+  const now = Math.floor(Date.now() / 1000)
+  fake.threads = [{ id: sourceId, cwd: await realpath(nativeWorktree), createdAt: now, updatedAt: now }]
+  const create = () => new TaskInbox(home, () => settings, () => {}, async () => {}, () => fake)
+  const inbox = create()
+  await inbox.load()
+  await inbox.addProject(project)
+  await inbox.saveNotes(inbox.state.projects[0].id, 'Windows launch first')
+  await inbox.sync()
+  const card = inbox.state.cards[0]
+  await inbox.handoff(card.id, card.prompt)
+  const worktree = inbox.state.cards[0].target!.cwd
+  assert.notEqual(worktree, cwd)
+  assert.equal(await git(worktree, 'rev-parse', 'HEAD'), before)
+  assert.equal(inbox.state.cards[0].target!.workspace?.projectRoot, cwd)
+  fake.threads.push({ id: newId, cwd: worktree, createdAt: now + 3, updatedAt: now + 3 })
+  await inbox.bindThread(card.id, newId)
+  await writeFile(path.join(worktree, 'feature.txt'), 'after\n')
+  await git(worktree, 'add', 'feature.txt')
+  await git(worktree, 'commit', '-m', 'Implement card')
+  const taskSha = await git(worktree, 'rev-parse', 'HEAD')
+  assert.equal(await readFile(path.join(project, 'feature.txt'), 'utf8'), 'before\n')
+  const choice = (await inbox.cardCommits(card.id)).find(commit => commit.sha === taskSha)!
+  await inbox.bindCommit(card.id, choice.sha, choice.cwd)
+
+  await writeFile(path.join(project, 'local.txt'), 'user data')
+  assert.match((await inbox.previewCardGit(card.id, 'apply')).blocked!, /未提交/)
+  await rm(path.join(project, 'local.txt'))
+  const apply = await inbox.previewCardGit(card.id, 'apply')
+  assert.deepEqual(apply.files, ['feature.txt'])
+  assert.ok(apply.confirmation, apply.blocked)
+  await inbox.confirmCardGit(card.id, apply.confirmation)
+  const applied = inbox.state.cards[0].git!.applied!.sha
+  assert.equal(await readFile(path.join(project, 'feature.txt'), 'utf8'), 'after\n')
+
+  const conflictTree = path.join(temporary, 'conflict-worktree')
+  await git(project, 'worktree', 'add', '-b', 'conflict', conflictTree, applied)
+  await writeFile(path.join(conflictTree, 'feature.txt'), 'later change\n')
+  await git(conflictTree, 'add', 'feature.txt')
+  await git(conflictTree, 'commit', '-m', 'Later change')
+  const conflict = await previewGit('undo', conflictTree, (await gitWorkspace(project))!, applied)
+  assert.match(conflict.blocked!, /冲突/)
+  assert.deepEqual(conflict.conflicts, ['feature.txt'])
+  assert.equal(await readFile(path.join(conflictTree, 'feature.txt'), 'utf8'), 'later change\n')
+  assert.equal(await git(conflictTree, 'status', '--porcelain'), '')
+
+  const stale = await inbox.previewCardGit(card.id, 'undo')
+  await writeFile(path.join(project, 'local.txt'), 'keep this')
+  await assert.rejects(inbox.confirmCardGit(card.id, stale.confirmation!), /未提交/)
+  assert.equal(inbox.state.cards[0].git!.pending, undefined)
+  assert.equal(await readFile(path.join(project, 'local.txt'), 'utf8'), 'keep this')
+  await rm(path.join(project, 'local.txt'))
+  const undo = await inbox.previewCardGit(card.id, 'undo')
+  fake.failHistoryOnce = true
+  await assert.rejects(inbox.confirmCardGit(card.id, undo.confirmation!), /记录待同步/)
+  const reverted = inbox.state.cards[0].git!.undo!
+  assert.equal(reverted.history, 'pending')
+  assert.equal(reverted.source, applied)
+  assert.equal(reverted.threadId, newId)
+  assert.equal(await git(project, 'rev-parse', 'HEAD'), reverted.sha)
+  assert.equal(await readFile(path.join(project, 'feature.txt'), 'utf8'), 'before\n')
+  assert.equal(await readFile(path.join(worktree, 'feature.txt'), 'utf8'), 'after\n')
+  const restored = create()
+  await restored.load()
+  await restored.retryCardHistory(card.id)
+  assert.equal(restored.state.cards[0].git!.undo!.history, 'synced')
+  assert.equal(fake.history.length, 1)
+  assert.equal(await git(project, 'rev-parse', 'HEAD'), reverted.sha)
+})
+
 test('syncs changed project chats, hands off to the original thread, and persists decisions', async t => {
   const temporary = await mkdtemp(path.join(os.tmpdir(), 'hextech-inbox-test-'))
   t.after(() => rm(temporary, { recursive: true, force: true }))
@@ -99,7 +202,7 @@ test('syncs changed project chats, hands off to the original thread, and persist
   assert.equal(opened.at(-1)?.draft, card.prompt)
   assert.equal(inbox.state.desktopCooldownUntil, undefined)
 
-  await inbox.addStandalone('Draft a release note')
+  await inbox.addTask('Draft a release note')
   const solo = inbox.state.cards.find(item => !item.projectId)!
   await inbox.handoff(solo.id, solo.prompt, undefined, false, true)
   const desktopSelection = inbox.state.cards.find(item => item.id === solo.id)!

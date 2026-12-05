@@ -23,6 +23,8 @@ const api: HextechAPI = {
     return () => ipcRenderer.removeListener('hextech:desktop', listener)
   },
   getInboxThreads: id => ipcRenderer.invoke('hextech:inbox-threads', id),
+  getCardCommits: id => ipcRenderer.invoke('hextech:inbox-commits', id),
+  previewCardGit: (id, kind) => ipcRenderer.invoke('hextech:inbox-git-preview', id, kind),
   onInbox: callback => {
     const listener = (_event: unknown, state: InboxState) => callback(state)
     ipcRenderer.on('hextech:inbox', listener)

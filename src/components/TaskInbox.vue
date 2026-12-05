@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { ArrowRight, ArrowUpRight, Clock3, Folder, FolderPlus, Hexagon, History, Link2, NotebookPen, Plus, RefreshCw, Settings2, Sparkles, X } from '@lucide/vue'
-import type { InboxProject, InboxState, TaskCard, ThreadCandidate } from '../shared'
+import type { CardCommit, GitCardAction, GitPreview, InboxProject, InboxState, TaskCard, ThreadCandidate } from '../shared'
 
 const props = defineProps<{
   state: InboxState
@@ -16,15 +16,23 @@ const busy = ref('')
 const showProjects = ref(false)
 const showIndependent = ref(false)
 const independent = ref('')
+const taskProject = ref('')
 const editor = ref<TaskCard | null>(null)
 const draft = ref('')
 const destination = ref('')
+const direct = ref(false)
 const notebook = ref<InboxProject | null>(null)
 const notes = ref('')
 const linking = ref<TaskCard | null>(null)
 const options = ref<ThreadCandidate[]>([])
 const linkId = ref('')
 const localError = ref('')
+const gitCardId = ref('')
+const gitCard = computed(() => props.state.cards.find(card => card.id === gitCardId.value))
+const commits = ref<CardCommit[]>([])
+const commitIndex = ref(-1)
+const gitPreview = ref<GitPreview | null>(null)
+const gitError = ref('')
 
 const projectMap = computed(() => new Map(props.state.projects.map(project => [project.id, project])))
 const ready = computed(() => props.state.cards.filter(card => card.status === 'ready'))
@@ -58,6 +66,7 @@ async function perform(name: string, payload?: unknown, indicator = name) {
 function edit(card: TaskCard) {
   draft.value = card.prompt
   destination.value = ''
+  direct.value = false
   editor.value = card
 }
 
@@ -66,7 +75,7 @@ async function handoff() {
   const id = editor.value.id
   if (await perform('inbox-handoff', {
     id, prompt: draft.value, standalone: destination.value === 'standalone',
-    projectId: destination.value && destination.value !== 'standalone' ? destination.value : undefined,
+    projectId: destination.value && destination.value !== 'standalone' ? destination.value : undefined, direct: direct.value,
   }, id)) editor.value = null
 }
 
@@ -80,10 +89,12 @@ async function saveNotes() {
 }
 
 async function addIndependent() {
-  if (await perform('inbox-standalone', independent.value)) {
+  const projectId = taskProject.value
+  if (await perform(projectId ? 'inbox-add-project-task' : 'inbox-standalone',
+    projectId ? { projectId, prompt: independent.value } : independent.value)) {
     independent.value = ''
     showIndependent.value = false
-    active.value = 'standalone'
+    active.value = projectId || 'standalone'
   }
 }
 
@@ -101,6 +112,45 @@ async function link(card: TaskCard) {
 
 async function bind() {
   if (linking.value && await perform('inbox-bind', { id: linking.value.id, threadId: linkId.value })) linking.value = null
+}
+
+async function gitOperation(operation: () => Promise<void>) {
+  if (!window.hextech || busy.value) return
+  busy.value = 'git'
+  gitError.value = ''
+  try { await operation() }
+  catch (error) { gitError.value = (error as Error).message.replace(/^Error invoking remote method '.+?': (Error: )?/, '') }
+  finally { busy.value = '' }
+}
+
+async function openGit(card: TaskCard) {
+  gitCardId.value = card.id
+  gitPreview.value = null
+  commits.value = []
+  commitIndex.value = -1
+  gitError.value = ''
+  if (!card.git) await gitOperation(async () => { commits.value = await window.hextech!.getCardCommits(card.id) })
+}
+
+async function bindGitCommit() {
+  const selected = commits.value[commitIndex.value]
+  const id = gitCardId.value
+  if (selected) await gitOperation(() => window.hextech!.action('inbox-bind-commit', { id, sha: selected.sha, cwd: selected.cwd }))
+}
+
+async function previewGit(kind: GitCardAction) {
+  await gitOperation(async () => { gitPreview.value = await window.hextech!.previewCardGit(gitCardId.value, kind) })
+}
+
+async function confirmGit() {
+  const confirmation = gitPreview.value?.confirmation
+  if (!confirmation) return
+  gitPreview.value = null
+  await runGitAction('inbox-git-confirm', { id: gitCardId.value, confirmation })
+}
+
+async function runGitAction(name: string, payload: unknown = gitCardId.value) {
+  await gitOperation(() => window.hextech!.action(name, payload))
 }
 
 </script>
@@ -128,7 +178,7 @@ async function bind() {
           <p v-if="!overlay && projectMap.get(active)" class="project-location" :title="projectMap.get(active)?.root">{{ projectMap.get(active)?.root }}</p>
         </div>
         <div v-if="!overlay" class="inbox-controls">
-          <button class="secondary-button" title="新建独立任务" @click="showIndependent = true"><Plus :size="16"/> 新任务</button>
+          <button class="secondary-button" @click="taskProject = projectMap.has(active) ? active : ''; showIndependent = true"><Plus :size="16"/> 新任务</button>
           <template v-if="!demo">
             <button class="icon-button" title="立即同步" aria-label="立即同步" :disabled="state.status === 'syncing'" @click="action('inbox-sync')"><RefreshCw :size="17" :class="{ spin: state.status === 'syncing' }"/></button>
             <button v-if="scheduled || state.running || state.status === 'syncing'" class="run-button" @click="action(state.running || state.status === 'syncing' ? 'inbox-stop' : 'inbox-start')">{{ state.running || state.status === 'syncing' ? '暂停同步' : '开始同步' }}</button>
@@ -166,10 +216,11 @@ async function bind() {
             </template>
             <template v-else>
               <button v-if="card.status === 'handed-off'" class="secondary-button" @click="edit(card)">{{ card.target?.threadId ? '打开 Codex 会话' : '打开 Codex 草稿' }} <ArrowUpRight :size="14"/></button>
-              <button v-if="!demo && card.status === 'handed-off' && !card.target?.threadId" class="text-action" :disabled="!!busy" @click="link(card)"><Link2 :size="14"/> 关联会话</button>
+              <button v-if="!demo && card.target && !card.target.threadId" class="text-action" :disabled="!!busy" @click="link(card)"><Link2 :size="14"/> 关联会话</button>
               <button v-if="card.status === 'handed-off'" class="text-action" :disabled="!!busy" @click="perform('inbox-disposition', { id: card.id, status: 'resolved' })">标记完成</button>
-              <button v-else class="text-action" :disabled="!!busy" @click="perform('inbox-disposition', { id: card.id, status: 'ready' })">放回待办</button>
+              <button v-else-if="!card.git" class="text-action" :disabled="!!busy" @click="perform('inbox-disposition', { id: card.id, status: 'ready' })">放回待办</button>
               <button v-if="!demo && card.target" class="text-action" @click="action('inbox-folder', card.id)">打开目录</button>
+              <button v-if="!demo && card.target?.threadId" class="text-action" :disabled="!!busy" @click="openGit(card)">{{ card.git?.undo?.history === 'pending' ? '撤销记录待同步' : 'Git 改动' }}</button>
             </template>
           </div>
         </article>
@@ -198,7 +249,7 @@ async function bind() {
     <div v-if="editor" class="modal-backdrop" @click.self="editor = null">
       <section class="modal inbox-modal" role="dialog" aria-label="交给 Codex">
         <div class="modal-heading"><h2>{{ editor.title }}</h2><button class="icon-button" aria-label="关闭" @click="editor = null"><X :size="18"/></button></div>
-        <p>{{ demo ? '演示交接会把卡牌移到记录。' : (editor.target?.threadId || (!requiresDestination && editor.route === 'continue')) ? '将打开原会话并复制指令。在 Codex 里粘贴后发送。' : '将打开指定目录的 Codex 草稿，并复制指令。检查草稿后即可发送。' }}</p>
+        <p>{{ demo ? '演示交接会把卡牌移到记录。' : (editor.target?.threadId || (!requiresDestination && editor.route === 'continue')) ? '将打开原会话并复制指令。在 Codex 里粘贴后发送。' : '将打开 Codex 草稿，并复制指令。Git 项目的新任务默认使用独立工作区。' }}</p>
         <div v-if="editor.choices?.length" class="project-tools">
           <button v-for="choice in editor.choices" :key="choice.label" class="secondary-button" @click="draft = choice.prompt">{{ choice.label }}</button>
         </div>
@@ -209,12 +260,56 @@ async function bind() {
           <select id="card-destination" v-model="destination"><option disabled value="">请选择</option><option v-for="project in state.projects" :key="project.id" :value="project.id">{{ project.name }} · {{ project.root }}</option><option value="standalone">为这个任务创建独立目录</option></select>
         </template>
         <p v-else-if="!demo && (editor.target || editor.projectId)" class="card-directory">{{ editor.target?.cwd || projectMap.get(editor.projectId || '')?.root }}</p>
+        <label v-if="!demo && !editor.target && (editor.route === 'project' && !requiresDestination || requiresDestination && destination && destination !== 'standalone')" class="git-direct">
+          <input v-model="direct" type="checkbox"> 直接在项目目录工作
+        </label>
         <div class="modal-actions"><button class="secondary-button" @click="editor = null">返回</button><button data-testid="task-handoff" class="run-button" :disabled="!!busy || !draft.trim() || (requiresDestination && !destination)" @click="handoff">{{ demo ? '模拟交接' : '打开 Codex' }} <ArrowUpRight :size="15"/></button></div>
       </section>
     </div>
+    <div v-if="gitCard" class="modal-backdrop" @click.self="!busy && (gitCardId = '')">
+      <section class="modal inbox-modal" role="dialog" aria-label="卡牌 Git 改动">
+        <div class="modal-heading"><h2>卡牌 Git 改动</h2><button class="icon-button" aria-label="关闭" :disabled="!!busy" @click="gitCardId = ''"><X :size="18"/></button></div>
+        <p>{{ gitCard.title }}</p>
+        <p v-if="gitError" class="git-error" role="alert">{{ gitError }}</p>
+        <template v-if="gitPreview">
+          <h3>{{ gitPreview.kind === 'undo' ? '预览撤销' : '预览纳入项目' }}</h3>
+          <p class="git-path">{{ gitPreview.cwd }} · {{ gitPreview.branch || 'detached HEAD' }}<br>目标提交 {{ gitPreview.source.slice(0, 12) }}</p>
+          <p v-if="gitPreview.blocked" class="git-error">{{ gitPreview.blocked }}</p>
+          <ul class="git-files"><li v-for="file in gitPreview.conflicts.length ? gitPreview.conflicts : gitPreview.files" :key="file">{{ file }}</li></ul>
+          <div class="modal-actions"><button class="secondary-button" @click="gitPreview = null">返回</button><button v-if="gitPreview.confirmation" class="run-button" :disabled="!!busy" @click="confirmGit">{{ gitPreview.kind === 'undo' ? '确认撤销' : '确认纳入' }}</button></div>
+        </template>
+        <template v-else-if="gitCard.git">
+          <p>任务提交 <code>{{ gitCard.git.original.sha.slice(0, 12) }}</code> · {{ gitCard.git.original.title }}</p>
+          <p v-if="gitCard.git.applied">项目提交 <code>{{ gitCard.git.applied.sha.slice(0, 12) }}</code></p>
+          <p v-if="gitCard.git.undo">撤销提交 <code>{{ gitCard.git.undo.sha.slice(0, 12) }}</code> · {{ gitCard.git.undo.history === 'synced' ? '已写入原 Codex 会话' : '原会话记录待同步' }}</p>
+          <p v-if="gitCard.git.pending">上次操作待核对。确认目标分支和 Git 状态后，可读取实际操作结果。</p>
+          <div class="modal-actions git-buttons">
+            <button class="secondary-button" :disabled="!!busy" @click="action('inbox-target', gitCard.id)">打开执行会话</button>
+            <button v-if="gitCard.git.pending" class="run-button" :disabled="!!busy" @click="runGitAction('inbox-git-recover')">核对上次操作</button>
+            <button v-else-if="gitCard.git.undo?.history === 'pending'" class="run-button" :disabled="!!busy" @click="runGitAction('inbox-git-history')">重试记录同步</button>
+            <template v-else-if="!gitCard.git.undo">
+              <button v-if="!gitCard.git.applied" class="secondary-button" :disabled="!!busy" @click="previewGit('apply')">预览纳入项目</button>
+              <button class="run-button" :disabled="!!busy" @click="previewGit('undo')">预览撤销</button>
+            </template>
+          </div>
+        </template>
+        <template v-else>
+          <p>在执行会话完成并提交这张卡的改动后，选择对应的独立提交。</p>
+          <label v-if="commits.length" for="git-commit">任务提交</label>
+          <select v-if="commits.length" id="git-commit" v-model="commitIndex">
+            <option :value="-1" disabled>请选择提交</option>
+            <option v-for="(commit, index) in commits" :key="commit.sha" :value="index">{{ commit.sha.slice(0, 10) }} · {{ commit.title }} · {{ commit.cwd }}</option>
+          </select>
+          <p v-else-if="!busy && !gitError">还没有找到可关联的 Git 提交。</p>
+          <div class="modal-actions"><button class="secondary-button" :disabled="!!busy" @click="openGit(gitCard)">刷新提交</button><button class="run-button" :disabled="!!busy || commitIndex < 0" @click="bindGitCommit">关联提交</button></div>
+        </template>
+      </section>
+    </div>
     <div v-if="showIndependent" class="modal-backdrop" @click.self="showIndependent = false">
-      <section class="modal inbox-modal" role="dialog" aria-label="新建独立任务">
-        <div class="modal-heading"><h2>新建独立任务</h2><button class="icon-button" aria-label="关闭" @click="showIndependent = false"><X :size="18"/></button></div>
+      <section class="modal inbox-modal" role="dialog" aria-label="新建任务">
+        <div class="modal-heading"><h2>新建任务</h2><button class="icon-button" aria-label="关闭" @click="showIndependent = false"><X :size="18"/></button></div>
+        <label for="task-project">工作位置</label>
+        <select id="task-project" v-model="taskProject"><option value="">独立任务</option><option v-for="project in state.projects" :key="project.id" :value="project.id">{{ project.name }}</option></select>
         <label for="independent-prompt">你想做什么？</label><textarea id="independent-prompt" v-model="independent" maxlength="400" rows="4"/>
         <div class="modal-actions"><button class="run-button" :disabled="!!busy || !independent.trim()" @click="addIndependent">加入待办 <Plus :size="15"/></button></div>
       </section>
@@ -289,6 +384,12 @@ async function bind() {
 .directory-row div { display: grid; gap: 3px; min-width: 0; }
 .directory-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #a9b3bb; font-size: 12px; }
 .directory-row button { flex-shrink: 0; }
+.git-direct { display: flex !important; align-items: center; gap: 8px; }
+.git-direct input { width: auto; }
+.git-files { max-height: 180px; overflow: auto; padding-left: 21px; overflow-wrap: anywhere; }
+.git-error { color: #eeb29e !important; }
+.git-path { overflow-wrap: anywhere; }
+.git-buttons { flex-wrap: wrap; }
 .floating .inbox-main { padding: 22px 27px; }
 .floating .inbox-heading { margin-bottom: 17px; }
 .floating .inbox-heading h1 { font-size: 30px; }

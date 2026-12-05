@@ -7,6 +7,7 @@ import { AgentEngine } from './engine'
 import { ConnectionManager } from './connection'
 import { DESKTOP_COOLDOWN_MS, TaskInbox } from './inbox'
 import { directoryKey, validId } from './inbox-codex'
+import { validCommit } from './inbox-git'
 import { DesktopCards, type DesktopSurface } from './desktop-cards'
 import type { Settings, AgentState, InboxState } from '../src/shared'
 const dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -181,6 +182,14 @@ app.whenReady().then(async () => {
     if (!validId(id)) throw new Error('无效卡牌')
     return inbox.threadsForCard(id)
   })
+  ipcMain.handle('hextech:inbox-commits', (_event, id: unknown) => {
+    if (!validId(id)) throw new Error('无效卡牌')
+    return inbox.cardCommits(id)
+  })
+  ipcMain.handle('hextech:inbox-git-preview', (_event, id: unknown, kind: unknown) => {
+    if (!validId(id) || (kind !== 'apply' && kind !== 'undo')) throw new Error('无效 Git 操作')
+    return inbox.previewCardGit(id, kind)
+  })
   ipcMain.handle('hextech:report', (_event,id:unknown) => {
     if (typeof id !== 'string') throw new Error('无效报告')
     return engine.readReport(id)
@@ -237,7 +246,12 @@ app.whenReady().then(async () => {
       }
       case 'inbox-standalone': {
         if (typeof payload !== 'string') throw new Error('无效任务')
-        await inbox.addStandalone(payload)
+        await inbox.addTask(payload)
+        break
+      }
+      case 'inbox-add-project-task': {
+        if (typeof payload?.prompt !== 'string') throw new Error('无效任务')
+        await inbox.addTask(payload.prompt, requireId(payload.projectId))
         break
       }
       case 'inbox-disposition': {
@@ -246,10 +260,19 @@ app.whenReady().then(async () => {
         break
       }
       case 'inbox-source': await inbox.openSource(requireId(payload)); break
+      case 'inbox-target': await inbox.openTarget(requireId(payload)); break
       case 'inbox-bind': await inbox.bindThread(requireId(payload?.id), requireId(payload?.threadId)); break
+      case 'inbox-bind-commit': {
+        if (!validCommit(payload?.sha) || typeof payload?.cwd !== 'string') throw new Error('无效 Git 提交')
+        await inbox.bindCommit(requireId(payload.id), payload.sha, payload.cwd)
+        break
+      }
+      case 'inbox-git-confirm': await inbox.confirmCardGit(requireId(payload?.id), requireId(payload?.confirmation)); break
+      case 'inbox-git-recover': await inbox.recoverCardGit(requireId(payload)); break
+      case 'inbox-git-history': await inbox.retryCardHistory(requireId(payload)); break
       case 'inbox-handoff': {
         if (typeof payload?.prompt !== 'string') throw new Error('无效任务')
-        await inbox.handoff(requireId(payload.id), payload.prompt, payload.projectId === undefined ? undefined : requireId(payload.projectId), payload.standalone === true)
+        await inbox.handoff(requireId(payload.id), payload.prompt, payload.projectId === undefined ? undefined : requireId(payload.projectId), payload.standalone === true, false, payload.direct === true)
         break
       }
       case 'inbox-folder': {
@@ -351,7 +374,7 @@ app.whenReady().then(async () => {
       await waitFor('document.querySelectorAll("[data-testid=task-card]").length === 1')
       if (!inbox.state.cards.some(card => card.status === 'handed-off' && card.target?.threadId)) throw new Error('Demo did not route the card to the source thread')
       if (windowFor('summon')?.isVisible()) throw new Error('Desktop bar should stay hidden while the dashboard is visible')
-      for (const title of ['整理项目说明', '复查最近的测试结果', '补写一份发布摘要', '归档本周的工作笔记']) await inbox.addStandalone(title)
+      for (const title of ['整理项目说明', '复查最近的测试结果', '补写一份发布摘要', '归档本周的工作笔记']) await inbox.addTask(title)
       await page.executeJavaScript('document.querySelector(".close-window").click()')
       await waitUntil('close to tray', () => !main!.isVisible() && !tray!.isDestroyed() && Boolean(windowFor('summon')?.isVisible()))
       const summon = windowFor('summon')!
@@ -395,7 +418,7 @@ app.whenReady().then(async () => {
       await waitUntil('timer brings back the collapsed bar', () => summon.isVisible() && !deck.isVisible())
       for (const card of inbox.state.cards.filter(item => item.status === 'ready')) await inbox.disposition(card.id, 'dismissed')
       await waitUntil('no cards leaves desktop clear', () => !summon.isVisible() && !deck.isVisible())
-      await inbox.addStandalone('整理新的交付事项')
+      await inbox.addTask('整理新的交付事项')
       await waitUntil('new work wakes the bar', () => summon.isVisible() && !deck.isVisible())
       tray!.emit('click')
       await waitUntil('restore dashboard from tray', () => main!.isVisible() && !summon.isVisible())

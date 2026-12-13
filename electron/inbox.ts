@@ -3,7 +3,7 @@ import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/
 import path from 'node:path'
 import type { CardCommit, CardWorkspace, GitCardAction, GitPreview, InboxProject, InboxState, Settings, TaskCard } from '../src/shared'
 import { CodexClient } from './codex'
-import { codexLink, directoryKey, firstUserMessage, listLocalThreads, parseReview, readExcerpts, reviewPrompt, reviewSchema, type LocalThread } from './inbox-codex'
+import { codexLink, directoryKey, executionProgress, firstUserMessage, listLocalThreads, parseReview, readExcerpts, reviewPrompt, reviewSchema, type LocalThread } from './inbox-codex'
 import { commitCandidates, executePreview, gitAncestor, gitHead, GitPreviewChanged, gitWorkspace, previewGit, projectWorkspaces, recoverGit, taskWorktree, verifyCardCommit } from './inbox-git'
 import { checkThreadIdle, writeUndoHistory } from './inbox-history'
 
@@ -283,7 +283,8 @@ export class TaskInbox {
             await client.connect(this.settings().executable, { allowSignedOut: true })
             const { thread } = await client.request('thread/read', { threadId: target.threadId, includeTurns: false })
             if (typeof thread?.cwd !== 'string' || !(await this.matchesTarget(target, thread.cwd))) throw new Error('来源会话已离开此项目工作区，请重新确认工作位置')
-            target = { ...target, cwd: await existingDirectory(thread.cwd) }
+            const latest = await client.request('thread/turns/list', { threadId: target.threadId, limit: 1, itemsView: 'full', sortDirection: 'desc' })
+            target = { ...target, cwd: await existingDirectory(thread.cwd), baseline: latest.data?.[0]?.id, executionTurn: undefined }
           } finally {
             client.close()
           }
@@ -297,7 +298,7 @@ export class TaskInbox {
         selected.status = 'handed-off'
         selected.prompt = draft
         selected.snoozedUntil = undefined
-        selected.target = { ...target!, draft, openedAt: target!.openedAt ?? Date.now() }
+        selected.target = { ...target!, draft, progress: demo ? undefined : 'draft', openedAt: target!.openedAt ?? Date.now() }
         selected.updatedAt = Date.now()
         if (fromDesktop) current.desktopCooldownUntil = selected.updatedAt + DESKTOP_COOLDOWN_MS
       })
@@ -522,7 +523,7 @@ export class TaskInbox {
   async start() {
     if (this.settings().mode === 'demo') { await this.showDemo(); return }
     if (this.fileError) throw this.fileError
-    if (!this.data.projects.some(project => !project.inactive) && !this.data.cards.some(card => card.target && !card.target.threadId)) throw new Error('先添加一个 Codex 项目目录')
+    if (!this.data.projects.some(project => !project.inactive) && !this.data.cards.some(card => card.target && (!card.target.threadId || card.status === 'handed-off'))) throw new Error('先添加一个 Codex 项目目录')
     this.details.running = this.settings().rescanMinutes !== 0
     await this.sync()
   }
@@ -569,7 +570,7 @@ export class TaskInbox {
       const locations = await Promise.all(projects.map(project => projectWorkspaces(project.root).catch(() => [project.root])))
       const roots = [...new Set([
         ...locations.flat(),
-        ...this.data.cards.flatMap(card => ['handed-off', 'resolved'].includes(card.status) && card.target && !card.target.threadId ? [card.target.cwd] : []),
+        ...this.data.cards.flatMap(card => ['handed-off', 'resolved'].includes(card.status) && card.target && (!card.target.threadId || card.status === 'handed-off') ? [card.target.cwd] : []),
       ])]
       if (!roots.length) { this.details.message = '添加一个 Codex 项目目录后即可同步'; return }
       const analysisRoot = path.join(this.home, 'card-analysis')
@@ -579,6 +580,8 @@ export class TaskInbox {
       const threads = await listLocalThreads(client, roots, 4)
       check()
       await this.reconcileDrafts(client, threads, check)
+      await this.trackExecutions(client, threads, check)
+      check()
       if (!account || !['chatgpt', 'chatgptAuthTokens'].includes(account.type)) throw new Error('请登录 ChatGPT 后生成卡牌')
       this.quotaBlocked = false
       const updateQuota = (value: any) => {
@@ -632,8 +635,12 @@ export class TaskInbox {
             if (!data.projects.some(item => item.id === project.id && !item.inactive)) return 0
             let added = 0
             for (const id of result.resolvedIds) {
-              const card = data.cards.find(item => item.id === id && item.projectId === project.id && item.source?.threadId === thread.id)
-              if (card && openCard(card) && (card.source?.updatedAt ?? 0) < thread.updatedAt) {
+              const card = data.cards.find(item => item.id === id && item.projectId === project.id)
+              if (!card || !previous.some(item => item.id === id)) continue
+              const sourceDone = openCard(card) && card.source?.threadId === thread.id && card.source.updatedAt < thread.updatedAt
+              const targetDone = card.status === 'handed-off' && card.target?.threadId === thread.id &&
+                card.target.progress === 'review' && excerpts.some(entry => entry.role === 'assistant' && entry.turnId === card.target?.executionTurn)
+              if (sourceDone || targetDone) {
                 card.status = 'resolved'
                 card.updatedAt = Date.now()
               }
@@ -684,6 +691,26 @@ export class TaskInbox {
 
   private limitReached(settings: Settings) {
     return Boolean(settings.dailyLimit && this.data.usage.day === day() && this.data.usage.calls >= settings.dailyLimit)
+  }
+
+  private async trackExecutions(client: CodexClient, threads: LocalThread[], check: () => void) {
+    for (const card of this.data.cards) {
+      const target = card.target
+      if (card.status !== 'handed-off' || !target?.threadId || !target.draft ||
+        target.progress === 'review' || target.progress === 'failed' ||
+        !threads.some(thread => thread.id === target.threadId && directoryKey(thread.cwd) === directoryKey(target.cwd))) continue
+      check()
+      const update = await executionProgress(client, target).catch(() => undefined)
+      check()
+      if (!update || target.progress === update.progress) continue
+      await this.commit(false, data => {
+        const current = this.requireCard(data, card.id)
+        if (current.status !== 'handed-off' || current.target?.threadId !== target.threadId ||
+          current.target?.draft !== target.draft || current.target?.baseline !== target.baseline) return
+        Object.assign(current.target!, update)
+        current.updatedAt = Date.now()
+      })
+    }
   }
 
   private async reconcileDrafts(client: CodexClient, threads: LocalThread[], check: () => void) {

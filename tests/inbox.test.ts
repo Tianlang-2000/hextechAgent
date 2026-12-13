@@ -26,6 +26,7 @@ class FakeCodex extends CodexClient {
   response = ''
   route = 'continue'
   threads: { id: string; cwd: string; createdAt: number; updatedAt: number; status?: { type: string } }[] = []
+  execution?: { id: string; status: string; items: object[] }
   firstMessage = ''
   history: { threadId: string; item: object }[] = []
   failHistoryOnce = false
@@ -34,6 +35,7 @@ class FakeCodex extends CodexClient {
   async request(method: string, params?: any) {
     if (method === 'thread/list') return { data: this.threads.filter(thread => !params.cwd || [params.cwd].flat().includes(thread.cwd)) }
     if (method === 'thread/read') return { thread: this.threads.find(thread => thread.id === params.threadId) }
+    if (method === 'thread/turns/list' && this.execution) return { data: [this.execution] }
     if (method === 'thread/turns/list') return { data: [...this.history.filter(entry => entry.threadId === params.threadId).map(entry => ({ status: 'completed', items: [entry.item] })), { status: 'completed', id: 'turn-1', items: params.threadId === newId
       ? [{ type: 'userMessage', content: [{ type: 'text', text: this.firstMessage }] }]
       : [sourceMessage] }] }
@@ -291,4 +293,25 @@ test('same titles and shared quotes do not merge distinct tasks or suppress anot
   await inbox.sync()
   assert.equal(inbox.state.cards.length, 4)
   assert.equal(inbox.state.cards.filter(card => card.status === 'ready').length, 2)
+})
+
+test('opening a draft is not execution; only the matching completed turn can resolve the card', async t => {
+  const { inbox, fake } = await scenario(t)
+  await inbox.sync()
+  const card = inbox.state.cards[0]
+  await inbox.handoff(card.id, card.prompt)
+  fake.response = JSON.stringify({ suggestions: [], resolvedIds: [card.id] })
+  fake.threads[0].updatedAt++
+  await inbox.sync()
+  assert.equal(inbox.state.cards[0].target?.progress, 'draft')
+  fake.execution = { id: 'next', status: 'inProgress', items: [{ type: 'userMessage', content: [{ type: 'text', text: card.prompt }] }] }
+  fake.threads[0].status = { type: 'active' }
+  await inbox.sync()
+  assert.equal(inbox.state.cards[0].target?.progress, 'running')
+  fake.execution.status = 'completed'
+  fake.execution.items.push({ type: 'agentMessage', text: 'Launch verified.' })
+  fake.threads[0].status = undefined
+  fake.threads[0].updatedAt++
+  await inbox.sync()
+  assert.equal(inbox.state.cards[0].status, 'resolved')
 })

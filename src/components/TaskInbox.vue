@@ -49,6 +49,7 @@ const counts = computed(() => ready.value.reduce<Record<string, number>>((count,
   count[id] = (count[id] ?? 0) + 1
   return count
 }, {}))
+const progressLabels = { draft: '待确认发送', running: '执行中', review: '等待验收', failed: '执行失败或中断' }
 const labels = { ready: '待决定', later: '稍后再看', dismissed: '已跳过', 'handed-off': '已交接', resolved: '已完成' }
 const destinations = { continue: '接续原会话', project: '项目内新会话', standalone: '独立工作目录', choose: '选择工作位置' }
 const stamp = (time: number) => new Date(time).toLocaleString('zh-CN', { dateStyle: 'short', timeStyle: 'short' })
@@ -198,7 +199,7 @@ async function runGitAction(name: string, payload: unknown = gitCardId.value) {
 
       <div v-if="visible.length" class="inbox-grid">
         <article v-for="card in visible" :key="card.id" :class="['task-card', `task-${card.route}`]" data-testid="task-card">
-          <div class="task-card-top"><span class="task-mark"><Hexagon :size="33" :stroke-width="1"/><Sparkles :size="14"/></span><span>{{ projectName(card) }}</span><small>{{ card.status === 'ready' ? destinations[card.route] : labels[card.status] }}</small></div>
+          <div class="task-card-top"><span class="task-mark"><Hexagon :size="33" :stroke-width="1"/><Sparkles :size="14"/></span><span>{{ projectName(card) }}</span><small>{{ card.status === 'ready' ? destinations[card.route] : card.status === 'handed-off' && card.target?.progress ? progressLabels[card.target.progress] : labels[card.status] }}</small></div>
           <h2>{{ card.title }}</h2>
           <p v-if="card.reason" class="task-reason">{{ card.reason }}</p>
           <details v-if="card.source" class="task-source">
@@ -215,7 +216,7 @@ async function runGitAction(name: string, payload: unknown = gitCardId.value) {
               <button class="text-action" :disabled="!!busy" @click="perform('inbox-disposition', { id: card.id, status: 'dismissed' })">跳过</button>
             </template>
             <template v-else>
-              <button v-if="card.status === 'handed-off'" class="secondary-button" @click="edit(card)">{{ card.target?.threadId ? '打开 Codex 会话' : '打开 Codex 草稿' }} <ArrowUpRight :size="14"/></button>
+              <button v-if="card.status === 'handed-off'" class="secondary-button" @click="card.target?.executionTurn && card.target.progress !== 'failed' ? action('inbox-target', card.id) : edit(card)">{{ card.target?.threadId ? '打开 Codex 会话' : '打开 Codex 草稿' }} <ArrowUpRight :size="14"/></button>
               <button v-if="!demo && card.target && !card.target.threadId" class="text-action" :disabled="!!busy" @click="link(card)"><Link2 :size="14"/> 关联会话</button>
               <button v-if="card.status === 'handed-off'" class="text-action" :disabled="!!busy" @click="perform('inbox-disposition', { id: card.id, status: 'resolved' })">标记完成</button>
               <button v-else-if="!card.git" class="text-action" :disabled="!!busy" @click="perform('inbox-disposition', { id: card.id, status: 'ready' })">放回待办</button>

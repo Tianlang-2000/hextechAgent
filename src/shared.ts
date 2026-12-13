@@ -35,7 +35,8 @@ export interface TaskCard {
   id: string; projectId: string | null; title: string; reason: string; prompt: string;
   choices?: TaskChoice[];
   source?: CardSource; route: CardRoute; status: 'ready' | 'later' | 'dismissed' | 'handed-off' | 'resolved';
-  updatedAt: number; snoozedUntil?: number; target?: { cwd: string; threadId?: string; openedAt?: number; draft?: string; workspace?: CardWorkspace };
+  updatedAt: number; snoozedUntil?: number; target?: { cwd: string; threadId?: string; openedAt?: number; draft?: string;
+    baseline?: string; executionTurn?: string; progress?: 'draft' | 'running' | 'review' | 'failed'; workspace?: CardWorkspace };
   git?: CardGit;
 }
 export interface ProjectCandidate { root: string; name: string }

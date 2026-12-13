@@ -436,6 +436,12 @@ app.whenReady().then(async () => {
       await waitUntil('new work wakes the bar', () => summon.isVisible() && !deck.isVisible())
       tray!.emit('click')
       await waitUntil('restore dashboard from tray', () => main!.isVisible() && !summon.isVisible())
+      await page.executeJavaScript("window.hextech.action('settings', { experience: 'legacy' })")
+      await waitFor('Boolean(document.querySelector(".monitor-left"))')
+      if (engine.state.status !== 'stopped') throw new Error('Switching modes started inspection')
+      await page.executeJavaScript("window.hextech.action('settings', { experience: 'inbox' })")
+      await waitFor('Boolean(document.querySelector("[data-testid=task-card]"))')
+      if (engine.state.settings.allowWrite || engine.state.status !== 'stopped') throw new Error('Inspection remained enabled')
       quitting = true
       await stopWork()
       app.exit(0)

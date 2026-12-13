@@ -37,7 +37,7 @@ npm start
 
 ## 已有文件巡检和报告
 
-「连接与设置 → 文件巡检模式」可以切回此前的单目录巡检、三选一方案和历史报告。已有发布包的使用方式可在对应 [GitHub Release](https://github.com/Tianlang-2000/hextechAgent/releases) 查看。
+默认使用任务卡牌，旧巡检目录不会自动加入会话同步。开启「连接与设置 → 文件巡检模式」可以切回此前的单目录巡检、三选一方案和历史报告。已有发布包的使用方式可在对应 [GitHub Release](https://github.com/Tianlang-2000/hextechAgent/releases) 查看。
 
 ## 文档
 

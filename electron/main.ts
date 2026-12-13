@@ -166,7 +166,7 @@ app.whenReady().then(async () => {
   })
   const legacyRoot = saved.mode === 'codex' && typeof saved.root === 'string' &&
     ![app.getPath('desktop'), demoRoot].some(root => directoryKey(root) === directoryKey(saved.root!)) ? saved.root : undefined
-  await inbox.load(legacyRoot)
+  await inbox.load()
   connection = new ConnectionManager(state => {
     for (const window of [main, overlay]) if (window && !window.isDestroyed()) window.webContents.send('hextech:connection', state)
   }, url => shell.openExternal(url))
@@ -194,7 +194,7 @@ app.whenReady().then(async () => {
     if (typeof id !== 'string') throw new Error('无效报告')
     return engine.readReport(id)
   })
-  await engine.refreshReports()
+  if (engine.state.settings.experience === 'legacy') await engine.refreshReports()
   ipcMain.handle('hextech:root', async () => {
     const result = await dialog.showOpenDialog(main!, { title: '选择要持续巡检的目录', properties: ['openDirectory'] })
     return result.canceled ? null : result.filePaths[0]
@@ -204,6 +204,9 @@ app.whenReady().then(async () => {
       if (!validId(id)) throw new Error('无效的项目或卡牌')
       return id
     }
+    const legacy = engine.state.settings.experience === 'legacy'
+    if (!legacy && ['start', 'choose', 'next', 'deeper', 'reports-refresh', 'report', 'folder'].includes(action)) throw new Error('请先启用文件巡检模式')
+    if (legacy && action.startsWith('inbox-')) throw new Error('请先关闭文件巡检模式')
     switch(action) {
       case 'desktop-toggle':
         if (desktop.isSender('summon', event.sender.id) || desktop.isSender('deck', event.sender.id)) desktop.toggle()
@@ -315,9 +318,10 @@ app.whenReady().then(async () => {
           await stopWork()
           overlay?.hide()
         }
+        if ((clean.experience ?? engine.state.settings.experience) !== 'legacy') clean.allowWrite = false
         await engine.configure(clean)
         if (changedView) inbox.resetMode()
-        await engine.refreshReports()
+        if (engine.state.settings.experience === 'legacy') await engine.refreshReports()
         if(changedExecutable)connection.invalidate()
         await writeFile(path.join(userDir,'settings.json'),JSON.stringify(engine.state.settings,null,2),'utf8')
         break

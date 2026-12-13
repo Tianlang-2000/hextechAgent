@@ -55,7 +55,7 @@ export class TaskInbox {
     private createClient = () => new CodexClient(),
   ) {}
 
-  async load(legacyRoot?: string) {
+  async load() {
     await mkdir(this.home, { recursive: true })
     try {
       const parsed = JSON.parse(await readFile(this.filename, 'utf8'))
@@ -63,12 +63,7 @@ export class TaskInbox {
         !parsed.reviewed || !parsed.usage || !Number.isFinite(parsed.usage.calls)) throw new Error('格式无效')
       this.data = parsed
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        if (legacyRoot) {
-          const root = await existingDirectory(legacyRoot).catch(() => '')
-          if (root) await this.commit(false, data => data.projects.push({ id: randomUUID(), root, name: path.basename(root) || root, notes: '' }))
-        }
-      } else {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         this.fileError = new Error('卡牌数据读取失败，请检查应用数据中的 task-inbox.json')
         this.details.status = 'error'
         this.details.message = this.fileError.message

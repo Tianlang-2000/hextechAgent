@@ -23,6 +23,7 @@ const review = (route: string = 'continue') => JSON.stringify({
 
 class FakeCodex extends CodexClient {
   calls = 0
+  scopes: string[][] = []
   response = ''
   route = 'continue'
   threads: { id: string; cwd: string; createdAt: number; updatedAt: number; status?: { type: string } }[] = []
@@ -33,6 +34,7 @@ class FakeCodex extends CodexClient {
   async connect() { return { type: 'chatgpt' } }
   async listModels() { return [] }
   async request(method: string, params?: any) {
+    if (method === 'thread/list') this.scopes.push([params.cwd].flat())
     if (method === 'thread/list') return { data: this.threads.filter(thread => !params.cwd || [params.cwd].flat().includes(thread.cwd)) }
     if (method === 'thread/read') return { thread: this.threads.find(thread => thread.id === params.threadId) }
     if (method === 'thread/turns/list' && this.execution) return { data: [this.execution] }
@@ -330,6 +332,25 @@ test('overlapping worktrees are reviewed once under the explicitly registered di
   await inbox.sync()
   assert.equal(fake.calls, 1)
   assert.equal(inbox.state.cards[0]?.projectId, owner.id)
+  await inbox.removeProject(owner.id)
+  fake.threads[0].updatedAt++
   await inbox.sync()
+  assert.deepEqual(fake.scopes.at(-1), [project.root])
   assert.equal(fake.calls, 1)
+})
+
+test('removed projects cannot be reintroduced by pending drafts; re-adding resumes matching', async t => {
+  const { inbox, fake, project } = await scenario(t)
+  await inbox.addTask('Draft', project.id)
+  const card = inbox.state.cards[0]
+  await inbox.handoff(card.id, card.prompt)
+  fake.firstMessage = card.prompt
+  fake.threads = [{ ...fake.threads[0], id: newId, createdAt: fake.threads[0].createdAt + 5 }]
+  await inbox.removeProject(project.id)
+  await inbox.sync()
+  assert.equal(fake.scopes.length, 0)
+  assert.equal(inbox.state.cards[0].target?.threadId, undefined)
+  await inbox.addProject(project.root)
+  await inbox.sync()
+  assert.equal(inbox.state.cards.find(item => item.id === card.id)?.target?.threadId, newId)
 })

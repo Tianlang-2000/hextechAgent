@@ -195,6 +195,9 @@ export class TaskInbox {
 
   async removeProject(id: string) {
     if (this.settings().mode === 'demo') return
+    // Cancel reads queued with the old scope, keeping the scheduled interval for other projects.
+    this.active?.controller.abort()
+    this.active?.client.close()
     await this.commit(false, data => {
       const project = data.projects.find(item => item.id === id)
       if (project) project.inactive = true
@@ -520,10 +523,17 @@ export class TaskInbox {
     this.scheduleReminder()
   }
 
+  private syncTarget(card: TaskCard) {
+    const target = card.target
+    if (!target || !(card.status === 'handed-off' || (card.status === 'resolved' && !target.threadId))) return false
+    return !this.data.projects.some(project => project.inactive && (project.id === card.projectId ||
+      directoryKey(project.root) === directoryKey(target.workspace?.projectRoot ?? target.cwd)))
+  }
+
   async start() {
     if (this.settings().mode === 'demo') { await this.showDemo(); return }
     if (this.fileError) throw this.fileError
-    if (!this.data.projects.some(project => !project.inactive) && !this.data.cards.some(card => card.target && (!card.target.threadId || card.status === 'handed-off'))) throw new Error('先添加一个 Codex 项目目录')
+    if (!this.data.projects.some(project => !project.inactive) && !this.data.cards.some(card => this.syncTarget(card))) throw new Error('先添加一个 Codex 项目目录')
     this.details.running = this.settings().rescanMinutes !== 0
     await this.sync()
   }
@@ -567,14 +577,21 @@ export class TaskInbox {
     let newCards = 0
     try {
       const projects = this.data.projects.filter(project => !project.inactive)
-      const locations = await Promise.all(projects.map(project => projectWorkspaces(project.root).catch(() => [project.root])))
+      const excluded = new Set(this.data.projects.filter(project => project.inactive).map(project => directoryKey(project.root)))
+      for (const card of this.data.cards) {
+        if (card.target?.workspace?.base && excluded.has(directoryKey(card.target.workspace.projectRoot))) excluded.add(directoryKey(card.target.cwd))
+      }
+      const locations = await Promise.all(projects.map(async project =>
+        (await projectWorkspaces(project.root).catch(() => [project.root])).filter(root => !excluded.has(directoryKey(root)))))
+      check()
       const roots = [...new Set([
         ...locations.flat(),
-        ...this.data.cards.flatMap(card => ['handed-off', 'resolved'].includes(card.status) && card.target && (!card.target.threadId || card.status === 'handed-off') ? [card.target.cwd] : []),
+        ...this.data.cards.flatMap(card => this.syncTarget(card) && card.target && !excluded.has(directoryKey(card.target.cwd)) ? [card.target.cwd] : []),
       ])]
       if (!roots.length) { this.details.message = '添加一个 Codex 项目目录后即可同步'; return }
       const analysisRoot = path.join(this.home, 'card-analysis')
       await mkdir(analysisRoot, { recursive: true })
+      check()
       const account = await client.connect(settings.executable, { allowSignedOut: true, cwd: analysisRoot })
       check()
       const threads = await listLocalThreads(client, roots, 4)
@@ -687,7 +704,7 @@ export class TaskInbox {
       this.details.message = (error as Error).message
     } finally {
       client.close()
-      if (!controller.signal.aborted) {
+      if (controller.signal.aborted) { this.details.status = 'idle'; this.details.message = ''; this.publish() } else {
         if (this.details.status !== 'error') this.details.status = 'waiting'
         this.publish()
       }
@@ -705,7 +722,7 @@ export class TaskInbox {
   private async trackExecutions(client: CodexClient, threads: LocalThread[], check: () => void) {
     for (const card of this.data.cards) {
       const target = card.target
-      if (card.status !== 'handed-off' || !target?.threadId || !target.draft ||
+      if (!this.syncTarget(card) || card.status !== 'handed-off' || !target?.threadId || !target.draft ||
         target.progress === 'review' || target.progress === 'failed' ||
         !threads.some(thread => thread.id === target.threadId && directoryKey(thread.cwd) === directoryKey(target.cwd))) continue
       check()
@@ -723,7 +740,7 @@ export class TaskInbox {
   }
 
   private async reconcileDrafts(client: CodexClient, threads: LocalThread[], check: () => void) {
-    const pending = this.data.cards.filter(card => ['handed-off', 'resolved'].includes(card.status) && card.target?.openedAt && !card.target.threadId && card.target.draft)
+    const pending = this.data.cards.filter(card => this.syncTarget(card) && card.target?.openedAt && !card.target.threadId && card.target.draft)
     if (!pending.length) return
     const known = new Set(this.data.cards.map(card => card.target?.threadId).filter(Boolean))
     const matches = new Map<string, string[]>()
@@ -732,6 +749,7 @@ export class TaskInbox {
       const candidates = pending.filter(card => directoryKey(card.target!.cwd) === directoryKey(thread.cwd) &&
         thread.createdAt >= Math.floor(card.target!.openedAt! / 1000))
       if (!candidates.length) continue
+      check()
       const first = await firstUserMessage(client, thread.id).catch(() => '')
       check()
       const matching = candidates.filter(card => first && card.target!.draft === first)

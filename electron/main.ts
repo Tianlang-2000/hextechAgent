@@ -1,8 +1,9 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, screen, shell, Tray, type Rectangle } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, net, screen, shell, Tray, type Rectangle } from 'electron'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { mkdirSync, mkdtempSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { compareVersions, fetchVersion, releases } from './updates'
 import { AgentEngine } from './engine'
 import { ConnectionManager } from './connection'
 import { DESKTOP_COOLDOWN_MS, TaskInbox } from './inbox'
@@ -103,6 +104,33 @@ async function quit() {
   connection.close()
   try { await stopWork() } finally { desktop.dispose(); app.quit() }
 }
+let checking: Promise<void> | undefined
+let manualCheck = false
+function checkUpdates(manual: boolean) {
+  manualCheck ||= manual
+  if (checking) return checking
+  checking = (async () => {
+    const current = app.getVersion()
+    const version = await fetchVersion(urlFetch).catch(() => undefined)
+    const newer = version && compareVersions(version, current) > 0
+    if (quitting || !main || main.isDestroyed() || (!manualCheck && !newer)) return
+    const message = !version ? '未能检查更新' : newer ? '发现新版本 v' + version : '当前已是最新版本'
+    const detail = '当前版本 v' + current + (newer
+      ? '。请下载新版 x64 安装包，从托盘退出海克斯后运行安装程序。'
+      : !version ? '。请检查网络后重试，或直接查看 GitHub 发布页。' : '。')
+    const result = await dialog.showMessageBox(main, {
+      type: version ? 'info' : 'warning', title: '海克斯 Agent · 检查更新', message, detail,
+      buttons: newer ? ['打开下载页', '稍后'] : !version ? ['查看发布页', '关闭'] : ['确定'],
+      cancelId: newer || !version ? 1 : 0,
+    })
+    if (result.response === 0 && (newer || !version)) {
+      await shell.openExternal(newer ? releases + '/tag/v' + version : releases)
+    }
+  })().finally(() => { checking = undefined; manualCheck = false })
+  return checking
+}
+const urlFetch: typeof fetch = (url, init) => net.fetch(url.toString(), init)
+
 function createTray() {
   tray = new Tray(nativeImage.createFromPath(iconPath()).resize({ width: 24, height: 24 }))
   tray.setToolTip('海克斯 Agent')
@@ -111,6 +139,7 @@ function createTray() {
     { label: '恢复桌面横条', click: restoreDesktop },
     { label: '隐藏桌面横条', click: () => desktop.hide() },
     { type: 'separator' },
+    { label: '检查更新…', click: () => { showMain(); void checkUpdates(true).catch(console.error) } },
     { label: '退出海克斯', click: () => void quit() },
   ]))
   tray.on('click', showMain)
@@ -208,6 +237,7 @@ app.whenReady().then(async () => {
     if (!legacy && ['start', 'choose', 'next', 'deeper', 'reports-refresh', 'report', 'folder'].includes(action)) throw new Error('请先启用文件巡检模式')
     if (legacy && action.startsWith('inbox-')) throw new Error('请先关闭文件巡检模式')
     switch(action) {
+      case 'check-updates': await checkUpdates(true); break
       case 'desktop-toggle':
         if (desktop.isSender('summon', event.sender.id) || desktop.isSender('deck', event.sender.id)) desktop.toggle()
         break
@@ -360,6 +390,7 @@ app.whenReady().then(async () => {
   screen.on('display-removed', () => desktop.render())
   main.once('ready-to-show', () => main?.show())
   await load(main)
+  if (app.isPackaged && !testing) void checkUpdates(false).catch(console.error)
   if (inboxSmoke) {
     try {
       const until = Date.now() + 20_000

@@ -176,3 +176,29 @@ export async function recoverGit(preview: GitPreview, expected: { repository: st
   }
   return { cwd: preview.cwd, sha: commit.sha, title: commit.title.slice(0, 140) }
 }
+
+export async function removeTaskWorktree(home: string, id: string, project: GitWorkspace, cwd: string,
+  confirm: (root: string, branch: string) => Promise<boolean>) {
+  if (!validId(id)) throw new Error('无效卡牌 ID')
+  const root = path.join(home, 'git-worktrees', id)
+  const branch = `hextech/card-${id}`
+  const verify = async () => {
+    const workspace = await gitWorkspace(root)
+    if (!workspace || directoryKey(workspace.root) !== directoryKey(root) ||
+      directoryKey(project.root) === directoryKey(root) || directoryKey(workspace.repository) !== directoryKey(project.repository) ||
+      directoryKey(path.join(root, project.prefix)) !== directoryKey(cwd) || !(await lstat(path.join(root, '.git'))).isFile()) {
+      throw new Error('只能清理海克斯为这张卡创建的独立工作区')
+    }
+    const state = await checkoutState(root)
+    if (state.branch !== branch) throw new Error('工作区分支已变化')
+    if (!state.clean || await git(root, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z')) {
+      throw new Error('请先处理未提交、未跟踪、被忽略的文件或进行中的 Git 操作')
+    }
+    return state.before
+  }
+  const head = await verify()
+  if (!await confirm(root, branch)) return false
+  if (head !== await verify()) throw new Error('工作区提交已变化，请重新确认')
+  await git(project.root, 'worktree', 'remove', root)
+  return true
+}

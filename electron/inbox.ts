@@ -4,7 +4,7 @@ import path from 'node:path'
 import type { CardCommit, CardWorkspace, GitCardAction, GitPreview, InboxProject, InboxState, Settings, TaskCard } from '../src/shared'
 import { CodexClient } from './codex'
 import { codexLink, directoryKey, executionProgress, firstUserMessage, listLocalThreads, parseReview, readExcerpts, reviewPrompt, reviewSchema, type LocalThread } from './inbox-codex'
-import { commitCandidates, executePreview, gitAncestor, gitHead, GitPreviewChanged, gitWorkspace, previewGit, projectWorkspaces, recoverGit, taskWorktree, verifyCardCommit } from './inbox-git'
+import { commitCandidates, executePreview, gitAncestor, gitHead, GitPreviewChanged, gitWorkspace, previewGit, projectWorkspaces, recoverGit, removeTaskWorktree, taskWorktree, verifyCardCommit } from './inbox-git'
 import { checkThreadIdle, writeUndoHistory } from './inbox-history'
 
 interface InboxFile {
@@ -225,7 +225,7 @@ export class TaskInbox {
     await this.commit(this.settings().mode === 'demo', data => {
       if (this.launching.has(id)) throw new Error('卡牌正在交接')
       const card = this.requireCard(data, id)
-      if (status === 'ready' && card.git) throw new Error('这张卡保留 Git 记录，请新建任务继续工作')
+      if (status === 'ready' && (card.git || card.target?.workspace?.removed)) throw new Error('这张卡保留 Git 记录，请新建任务继续工作')
       card.status = status
       card.snoozedUntil = status === 'later' ? Date.now() + 60 * 60 * 1000 : undefined
       card.updatedAt = Date.now()
@@ -346,16 +346,16 @@ export class TaskInbox {
     const workspace = snapshot.target!.workspace ?? await this.workspaceAt(snapshot.target!.cwd)
     await this.commit(false, data => {
       const card = this.requireCard(data, id)
-      if (!['handed-off', 'resolved'].includes(card.status) || !card.target || card.target.threadId || card.target.cwd !== snapshot.target!.cwd) throw new Error('卡牌位置已变化，请重试')
+      if (this.launching.has(id) || !['handed-off', 'resolved'].includes(card.status) || !card.target || card.target.threadId || card.target.cwd !== snapshot.target!.cwd) throw new Error('卡牌位置已变化，请重试')
       card.target = { ...card.target, threadId, cwd: choice.cwd!, workspace }
     })
   }
 
-  private async gitContext(id: string) {
+  private async gitContext(id: string, cleanup = false) {
     if (this.settings().mode === 'demo') throw new Error('Git 操作需要真实项目')
     if (this.fileError) throw this.fileError
     const card = this.requireCard(this.data, id)
-    if (!card.target?.threadId) throw new Error('先把卡牌关联到执行它的 Codex 会话')
+    if (!card.target || (!cleanup && (!card.target.threadId || card.target.workspace?.removed))) throw new Error('先把卡牌关联到执行它的 Codex 会话')
     let projectRoot = card.target.workspace?.projectRoot ?? card.target.cwd
     let scope = await gitWorkspace(projectRoot)
     if (!scope || (card.target.workspace && directoryKey(card.target.workspace.repository) !== directoryKey(scope.repository))) throw new Error('原 Git 仓库已不可用')
@@ -415,8 +415,8 @@ export class TaskInbox {
     return preview
   }
 
-  private async withGitOperation<T>(id: string, run: (context: Awaited<ReturnType<TaskInbox['gitContext']>>) => Promise<T>) {
-    const context = await this.gitContext(id)
+  private async withGitOperation<T>(id: string, run: (context: Awaited<ReturnType<TaskInbox['gitContext']>>) => Promise<T>, cleanup = false) {
+    const context = await this.gitContext(id, cleanup)
     const key = directoryKey(context.scope.repository)
     if (this.repositoriesBusy.has(key) || this.launching.has(id)) throw new Error('此仓库正在处理另一项海克斯操作')
     this.repositoriesBusy.add(key)
@@ -429,6 +429,31 @@ export class TaskInbox {
       this.repositoriesBusy.delete(key)
       this.launching.delete(id)
     }
+  }
+
+  async cleanupWorktree(id: string, confirm: (root: string, branch: string) => Promise<boolean>) {
+    await this.withGitOperation(id, async ({ scope }) => {
+      const card = this.requireCard(this.data, id)
+      const target = card.target
+      if (card.status !== 'resolved' || !target?.workspace?.base || target.workspace.removed ||
+        card.git?.pending || card.git?.undo?.history === 'pending' || (card.git && !card.git.applied && !card.git.undo)) {
+        throw new Error('请先完成卡牌、处理关联提交并同步撤销记录')
+      }
+      const removed = await removeTaskWorktree(this.home, id, scope, target.cwd, async (root, branch) => {
+        if (!await confirm(root, branch)) return false
+        const client = this.createClient()
+        try {
+          await client.connect(this.settings().executable, { allowSignedOut: true })
+          if (target.threadId) await checkThreadIdle(client, target.threadId)
+          if ((await listLocalThreads(client, [target.cwd], 4)).some(thread => thread.active)) throw new Error('工作区还有运行中的会话')
+          return true
+        } finally { client.close() }
+      })
+      if (removed) await this.commit(false, data => {
+        this.requireCard(data, id).target!.workspace!.removed = true
+        this.gitPreviews.delete(id)
+      })
+    }, true)
   }
 
   async confirmCardGit(id: string, confirmation: string) {
@@ -525,7 +550,7 @@ export class TaskInbox {
 
   private syncTarget(card: TaskCard) {
     const target = card.target
-    if (!target || !(card.status === 'handed-off' || (card.status === 'resolved' && !target.threadId))) return false
+    if (!target || target.workspace?.removed || !(card.status === 'handed-off' || (card.status === 'resolved' && !target.threadId))) return false
     return !this.data.projects.some(project => project.inactive && (project.id === card.projectId ||
       directoryKey(project.root) === directoryKey(target.workspace?.projectRoot ?? target.cwd)))
   }
@@ -760,7 +785,7 @@ export class TaskInbox {
     if ([...matches.values()].some(ids => ids.length === 1)) await this.commit(false, data => {
       for (const [id, ids] of matches) {
         const card = data.cards.find(item => item.id === id)
-        if (ids.length === 1 && card?.target && ['handed-off', 'resolved'].includes(card.status) && !card.target.threadId) card.target.threadId = ids[0]
+        if (!this.launching.has(id) && ids.length === 1 && card?.target && ['handed-off', 'resolved'].includes(card.status) && !card.target.threadId) card.target.threadId = ids[0]
       }
     })
   }

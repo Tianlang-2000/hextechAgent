@@ -270,6 +270,16 @@ app.whenReady().then(async () => {
         await inbox.bindCommit(requireId(payload.id), payload.sha, payload.cwd)
         break
       }
+      case 'inbox-cleanup':
+        await inbox.cleanupWorktree(requireId(payload), async (root, branch) => {
+          const result = await dialog.showMessageBox(main!, {
+            type: 'warning', buttons: ['取消', '移除独立工作区'], defaultId: 0, cancelId: 0,
+            message: '确认移除这张卡的独立工作区？',
+            detail: `将删除目录 ${root}，保留分支 ${branch} 和所有提交。原会话将失去工作目录，这张卡将无法再操作 Git。请先关闭使用该目录的程序。`,
+          })
+          return result.response === 1
+        })
+        break
       case 'inbox-git-confirm': await inbox.confirmCardGit(requireId(payload?.id), requireId(payload?.confirmation)); break
       case 'inbox-git-recover': await inbox.recoverCardGit(requireId(payload)); break
       case 'inbox-git-history': await inbox.retryCardHistory(requireId(payload)); break

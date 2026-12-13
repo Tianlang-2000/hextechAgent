@@ -171,6 +171,23 @@ test('runs a card in its own worktree, applies and undoes just its commit, and r
   await restored.retryCardHistory(card.id)
   assert.equal(restored.state.cards[0].git!.undo!.history, 'synced')
   assert.equal(fake.history.length, 1)
+  await restored.cleanupWorktree(card.id, async () => false)
+  assert.equal(await git(worktree, 'rev-parse', 'HEAD'), taskSha)
+  const ignored = path.join(worktree, '.env')
+  await writeFile(path.join(project, '.git', 'info', 'exclude'), '.env\n')
+  await writeFile(ignored, 'private')
+  await assert.rejects(restored.cleanupWorktree(card.id, async () => true), /被忽略/)
+  assert.equal(await readFile(ignored, 'utf8'), 'private')
+  await rm(ignored)
+  await assert.rejects(restored.cleanupWorktree(card.id, async () => {
+    await writeFile(path.join(worktree, 'draft.txt'), 'keep')
+    return true
+  }), /未提交/)
+  await rm(path.join(worktree, 'draft.txt'))
+  await restored.cleanupWorktree(card.id, async () => true)
+  assert.equal(restored.state.cards[0].target?.workspace?.removed, true)
+  await assert.rejects(realpath(worktree), { code: 'ENOENT' })
+  assert.equal(await git(project, 'rev-parse', `hextech/card-${card.id}`), taskSha)
   assert.equal(await git(project, 'rev-parse', 'HEAD'), reverted.sha)
 })
 

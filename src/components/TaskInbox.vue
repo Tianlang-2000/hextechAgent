@@ -207,7 +207,8 @@ async function runGitAction(name: string, payload: unknown = gitCardId.value) {
             <blockquote>{{ card.source.quote }}</blockquote>
             <button v-if="!demo" class="text-action" @click="action('inbox-source', card.id)">打开来源会话 <ArrowUpRight :size="13"/></button>
           </details>
-          <p v-if="card.target && !demo" class="card-directory" :title="card.target.cwd">{{ card.target.cwd }}</p>
+          <p v-if="card.target?.workspace?.removed" class="card-directory">工作区已移除 · 保留分支 hextech/card-{{ card.id }}</p>
+          <p v-else-if="card.target && !demo" class="card-directory" :title="card.target.cwd">{{ card.target.cwd }}</p>
           <time v-if="card.status === 'later' && card.snoozedUntil" class="later-date">稍后提醒 · {{ stamp(card.snoozedUntil) }}</time>
           <div class="task-actions">
             <template v-if="card.status === 'ready'">
@@ -217,11 +218,12 @@ async function runGitAction(name: string, payload: unknown = gitCardId.value) {
             </template>
             <template v-else>
               <button v-if="card.status === 'handed-off'" class="secondary-button" @click="card.target?.executionTurn && card.target.progress !== 'failed' ? action('inbox-target', card.id) : edit(card)">{{ card.target?.threadId ? '打开 Codex 会话' : '打开 Codex 草稿' }} <ArrowUpRight :size="14"/></button>
-              <button v-if="!demo && card.target && !card.target.threadId" class="text-action" :disabled="!!busy" @click="link(card)"><Link2 :size="14"/> 关联会话</button>
+              <button v-if="!demo && card.target && !card.target.workspace?.removed && !card.target.threadId" class="text-action" :disabled="!!busy" @click="link(card)"><Link2 :size="14"/> 关联会话</button>
               <button v-if="card.status === 'handed-off'" class="text-action" :disabled="!!busy" @click="perform('inbox-disposition', { id: card.id, status: 'resolved' })">标记完成</button>
-              <button v-else-if="!card.git" class="text-action" :disabled="!!busy" @click="perform('inbox-disposition', { id: card.id, status: 'ready' })">放回待办</button>
-              <button v-if="!demo && card.target" class="text-action" @click="action('inbox-folder', card.id)">打开目录</button>
-              <button v-if="!demo && card.target?.threadId" class="text-action" :disabled="!!busy" @click="openGit(card)">{{ card.git?.undo?.history === 'pending' ? '撤销记录待同步' : 'Git 改动' }}</button>
+              <button v-else-if="!card.git && !card.target?.workspace?.removed" class="text-action" :disabled="!!busy" @click="perform('inbox-disposition', { id: card.id, status: 'ready' })">放回待办</button>
+              <button v-if="!demo && card.target && !card.target.workspace?.removed" class="text-action" @click="action('inbox-folder', card.id)">打开目录</button>
+              <button v-if="!demo && card.status === 'resolved' && card.target?.workspace?.base && !card.target.workspace.removed" class="text-action" :disabled="!!busy" @click="perform('inbox-cleanup', card.id)">清理工作区</button>
+              <button v-if="!demo && card.target?.threadId && !card.target.workspace?.removed" class="text-action" :disabled="!!busy" @click="openGit(card)">{{ card.git?.undo?.history === 'pending' ? '撤销记录待同步' : 'Git 改动' }}</button>
             </template>
           </div>
         </article>

@@ -20,7 +20,7 @@ export interface CardSource {
   threadId: string; turnId: string; threadName: string; quote: string; updatedAt: number
 }
 export interface TaskChoice { label: string; prompt: string }
-export interface CardWorkspace { projectRoot: string; repository: string; prefix: string; base?: string }
+export interface CardWorkspace { projectRoot: string; repository: string; prefix: string; base?: string; removed?: boolean }
 export interface CardCommit { cwd: string; sha: string; title: string }
 export type GitCardAction = 'apply' | 'undo'
 export interface GitPreview {

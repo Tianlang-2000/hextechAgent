@@ -1,6 +1,6 @@
 {
   "name": "hextech-agent",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "description": "从本机 Codex 项目会话发现下一步，将待办做成海克斯卡牌",
   "homepage": "https://github.com/Tianlang-2000/hextechAgent",
@@ -47,7 +47,9 @@
     "vite-plugin-electron": "^1.1.2",
     "vue-tsc": "^2.2.0"
   },
-  "overrides": { "fast-uri": "^3.1.9" },
+  "overrides": {
+    "fast-uri": "^3.1.9"
+  },
   "build": {
     "appId": "com.hextech.agent",
     "productName": "Hextech Agent",

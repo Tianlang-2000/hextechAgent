@@ -42,7 +42,9 @@ try {
   if ($taskSmoke.ExitCode -ne 0) { throw "Installed app smoke test failed: $(Get-Content -LiteralPath (Join-Path $taskResults 'installed.stderr.log') -Raw)" }
   $taskSmokeResult = Get-Content -LiteralPath (Join-Path $taskResults 'smoke.json') -Raw -Encoding UTF8 | ConvertFrom-Json
   if (-not $taskSmokeResult.passed -or -not $taskSmokeResult.welcomeVerified -or -not $taskSmokeResult.bundledConnectionVerified -or -not $taskSmokeResult.generationPreferencesVerified) { throw 'Installed app test did not verify onboarding, connection and generation preferences' }
-  $taskResult = [ordered]@{ version=$taskVersion; installed=$true; desktopShortcut=$true; startMenuShortcut=$true; uninstallRegistered=$true; installedAppSmoke=$true; bundledConnection=$true }
+  $taskInbox = Start-Process -FilePath $taskExe -ArgumentList '--smoke-inbox' -WorkingDirectory $taskRoot -WindowStyle Hidden -RedirectStandardOutput (Join-Path $taskResults 'inbox.stdout.log') -RedirectStandardError (Join-Path $taskResults 'inbox.stderr.log') -Wait -PassThru
+  if ($taskInbox.ExitCode -ne 0) { throw "Installed inbox failed: $(Get-Content -LiteralPath (Join-Path $taskResults 'inbox.stderr.log') -Raw)" }
+  $taskResult = [ordered]@{ version=$taskVersion; installed=$true; desktopShortcut=$true; startMenuShortcut=$true; uninstallRegistered=$true; installedInbox=$true; installedAppSmoke=$true; bundledConnection=$true }
 } finally {
   $taskUninstaller = Join-Path $taskInstall 'Uninstall Hextech Agent.exe'
   if (Test-Path -LiteralPath $taskUninstaller) {

@@ -19,7 +19,6 @@ export const DESKTOP_COOLDOWN_MS = 10 * 60_000
 
 const emptyFile = (): InboxFile => ({ version: 1, projects: [], cards: [], reviewed: {}, usage: { day: '', calls: 0 } })
 const day = () => new Date().toLocaleDateString('en-CA')
-const equivalent = (title: string) => title.normalize('NFKC').replace(/[\p{P}\p{S}\s]/gu, '').toLowerCase()
 const openCard = (card: TaskCard) => card.status === 'ready' || card.status === 'later'
 
 async function existingDirectory(directory: string) {
@@ -640,11 +639,11 @@ export class TaskInbox {
               }
             }
             for (const suggestion of result.suggestions) {
-              const same = data.cards.find(card => card.projectId === project.id && (
-                card.id === suggestion.existingId || equivalent(card.title) === equivalent(suggestion.title) ||
-                (card.source?.threadId === thread.id && card.source?.quote === suggestion.quote)
-              ))
               const source = { threadId: thread.id, threadName: thread.name, updatedAt: thread.updatedAt, turnId: excerpts[suggestion.excerpt].turnId, quote: suggestion.quote }
+              const same = data.cards.find(card => card.projectId === project.id && card.source?.threadId === thread.id && (
+                (card.id === suggestion.existingId && openCard(card)) ||
+                (card.source.turnId === source.turnId && card.source.quote === source.quote && card.prompt === suggestion.prompt)
+              ))
               if (same) {
                 if (openCard(same) && (same.source?.updatedAt ?? 0) <= thread.updatedAt) {
                   Object.assign(same, { ...this.cardFields(suggestion), source, updatedAt: Date.now() })

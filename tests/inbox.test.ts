@@ -23,6 +23,7 @@ const review = (route: string = 'continue') => JSON.stringify({
 
 class FakeCodex extends CodexClient {
   calls = 0
+  response = ''
   route = 'continue'
   threads: { id: string; cwd: string; createdAt: number; updatedAt: number; status?: { type: string } }[] = []
   firstMessage = ''
@@ -54,7 +55,7 @@ class FakeCodex extends CodexClient {
     assert.match(prompt, /Windows launch first/)
     assert.equal(options.ephemeral, true)
     assert.deepEqual(options.config?.mcp_servers, { sample: { enabled: false } })
-    return review(this.route)
+    return this.response || review(this.route)
   }
 }
 
@@ -258,4 +259,36 @@ test('uses a separate project for ambiguous work only after a location is select
   await inbox.handoff(card.id, card.prompt, inbox.state.projects[1].id)
   assert.equal(new URL(opened).searchParams.get('path'), destination)
   assert.equal(inbox.state.cards[0].target?.cwd, destination)
+})
+
+async function scenario(t: import('node:test').TestContext) {
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'hextech-sync-'))
+  t.after(() => rm(temp, { recursive: true, force: true }))
+  const cwd = await realpath(temp)
+  const fake = new FakeCodex()
+  const now = Math.floor(Date.now() / 1000)
+  fake.threads = [{ id: sourceId, cwd, createdAt: now, updatedAt: now }]
+  const inbox = new TaskInbox(path.join(cwd, 'app'), () => ({
+    mode: 'codex', root: '', executable: '', model: '', allowWrite: false, floating: false,
+  }), () => {}, async () => {}, () => fake)
+  await inbox.load()
+  await inbox.addProject(cwd)
+  const project = inbox.state.projects[0]
+  await inbox.saveNotes(project.id, 'Windows launch first')
+  return { inbox, fake, project }
+}
+
+test('same titles and shared quotes do not merge distinct tasks or suppress another thread', async t => {
+  const { inbox, fake } = await scenario(t)
+  const result = JSON.parse(review())
+  result.suggestions.push({ ...result.suggestions[0], prompt: 'Verify another module' })
+  fake.response = JSON.stringify(result)
+  await inbox.sync()
+  assert.equal(inbox.state.cards.length, 2)
+  for (const card of inbox.state.cards) await inbox.disposition(card.id, 'dismissed')
+  fake.threads[0].updatedAt++
+  fake.threads.push({ ...fake.threads[0], id: randomUUID() })
+  await inbox.sync()
+  assert.equal(inbox.state.cards.length, 4)
+  assert.equal(inbox.state.cards.filter(card => card.status === 'ready').length, 2)
 })

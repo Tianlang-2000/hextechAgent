@@ -56,6 +56,8 @@ export class TaskInbox {
 
   async load() {
     await mkdir(this.home, { recursive: true })
+    // Windows may supply an 8.3 alias while Git reports the long directory name.
+    this.home = await realpath(this.home)
     try {
       const parsed = JSON.parse(await readFile(this.filename, 'utf8'))
       if (parsed?.version !== 1 || !Array.isArray(parsed.projects) || !Array.isArray(parsed.cards) ||

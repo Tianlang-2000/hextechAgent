@@ -194,7 +194,7 @@ test('runs a card in its own worktree, applies and undoes just its commit, and r
 test('syncs changed project chats, hands off to the original thread, and persists decisions', async t => {
   const temporary = await mkdtemp(path.join(os.tmpdir(), 'hextech-inbox-test-'))
   t.after(() => rm(temporary, { recursive: true, force: true }))
-  const workspace = path.join(temporary, 'project')
+  const workspace = path.join(await realpath(temporary), 'project')
   const home = path.join(temporary, 'app')
   await mkdir(workspace)
   const now = Math.floor(Date.now() / 1000)
@@ -233,7 +233,7 @@ test('syncs changed project chats, hands off to the original thread, and persist
   const url = new URL(opened.at(-1)!.url)
   const directory = url.searchParams.get('path')!
   assert.equal(url.searchParams.get('prompt'), solo.prompt)
-  assert.equal(path.dirname(directory), path.join(home, 'task-workspaces'))
+  assert.equal(path.dirname(directory), path.join(await realpath(home), 'task-workspaces'))
   assert.deepEqual(await readdir(directory), [])
   fake.firstMessage = solo.prompt
   fake.threads.push({ id: newId, cwd: directory, updatedAt: now + 2, createdAt: now + 2 })
@@ -260,8 +260,8 @@ test('syncs changed project chats, hands off to the original thread, and persist
 test('uses a separate project for ambiguous work only after a location is selected', async t => {
   const temporary = await mkdtemp(path.join(os.tmpdir(), 'hextech-location-test-'))
   t.after(() => rm(temporary, { recursive: true, force: true }))
-  const root = path.join(temporary, 'source')
-  const destination = path.join(temporary, 'destination with spaces')
+  const root = path.join(await realpath(temporary), 'source')
+  const destination = path.join(await realpath(temporary), 'destination with spaces')
   await Promise.all([mkdir(root), mkdir(destination)])
   const now = Math.floor(Date.now() / 1000)
   const fake = new FakeCodex()

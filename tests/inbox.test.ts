@@ -315,3 +315,21 @@ test('opening a draft is not execution; only the matching completed turn can res
   await inbox.sync()
   assert.equal(inbox.state.cards[0].status, 'resolved')
 })
+
+test('overlapping worktrees are reviewed once under the explicitly registered directory', async t => {
+  const { inbox, fake, project } = await scenario(t)
+  const git = (...args: string[]) => promisify(execFile)('git', args, { cwd: project.root, windowsHide: true })
+  await git('init', '-b', 'main')
+  await git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'base')
+  const second = path.join(project.root, 'second')
+  await git('worktree', 'add', '-b', 'second', second)
+  await inbox.addProject(second)
+  const owner = inbox.state.projects[1]
+  await inbox.saveNotes(owner.id, 'Windows launch first')
+  fake.threads[0].cwd = owner.root
+  await inbox.sync()
+  assert.equal(fake.calls, 1)
+  assert.equal(inbox.state.cards[0]?.projectId, owner.id)
+  await inbox.sync()
+  assert.equal(fake.calls, 1)
+})

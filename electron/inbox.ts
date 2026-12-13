@@ -603,15 +603,24 @@ export class TaskInbox {
       const models = settings.model ? [] : await client.listModels()
       const model = settings.model || models.find(item => item.isDefault)?.model || models[0]?.model
       const cutoff = Math.floor(Date.now() / 1000) - 21 * 86400
-      const groups = locations.map(paths => new Set(paths.map(directoryKey))).map(paths => threads.filter(thread => paths.has(directoryKey(thread.cwd)) &&
-        !thread.active && thread.updatedAt >= cutoff && (this.data.reviewed[thread.id] ?? 0) < thread.updatedAt))
+      // Explicit registration wins. Shared worktrees otherwise belong to the first registered project.
+      const owners = new Map(projects.map((project, index) => [directoryKey(project.root), index]))
+      locations.forEach((paths, index) => {
+        for (const cwd of paths) if (!owners.has(directoryKey(cwd))) owners.set(directoryKey(cwd), index)
+      })
+      const groups = projects.map(() => [] as LocalThread[])
+      for (const thread of threads) {
+        const owner = owners.get(directoryKey(thread.cwd))
+        if (owner !== undefined && !thread.active && thread.updatedAt >= cutoff &&
+          (this.data.reviewed[thread.id] ?? 0) < thread.updatedAt) groups[owner].push(thread)
+      }
       const maxJobs = 6
       for (let index = 0; index < maxJobs && inspected < maxJobs; index++) {
         if (!groups.some(group => group[index])) break
         for (const [projectIndex, project] of projects.entries()) {
           check()
           const thread = groups[projectIndex][index]
-          if (!thread || inspected >= maxJobs || this.quotaBlocked || this.limitReached(settings)) continue
+          if (!thread || (this.data.reviewed[thread.id] ?? 0) >= thread.updatedAt || inspected >= maxJobs || this.quotaBlocked || this.limitReached(settings)) continue
           if (!this.data.projects.some(item => item.id === project.id && !item.inactive)) continue
           const excerpts = await readExcerpts(client, thread.id)
           check()

@@ -13,8 +13,10 @@ export async function findCodex(): Promise<string> {
   const resources = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath
   const candidates: string[] = []
   if (resources) candidates.push(path.join(resources, 'codex', 'vendor', triple, 'bin', name), path.join(resources, 'codex', 'vendor', triple, 'codex', name))
-  candidates.push(path.resolve('build/codex-runtime/vendor', triple, 'bin', name))
+  // A previous packaging run may have staged an older model catalog.
   candidates.push(path.resolve(`node_modules/@openai/codex-${process.platform}-${process.arch}/vendor`, triple, 'bin', name))
+  candidates.push(path.resolve(`node_modules/@openai/codex-${process.platform}-${process.arch}/vendor`, triple, 'codex', name))
+  candidates.push(path.resolve('build/codex-runtime/vendor', triple, 'bin', name))
   candidates.push(path.resolve('build/codex-runtime/vendor', triple, 'codex', name))
   candidates.push(...(process.env.PATH ?? '').split(path.delimiter).map(dir => path.join(dir, name)))
   if (process.platform === 'win32') {

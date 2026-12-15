@@ -523,6 +523,8 @@ app.whenReady().then(async () => {
       const preferences={model:selected.model,reasoningEffort:selected.efforts.at(-1)!.id,serviceTier:selected.tiers[0]?.id||'default'}
       await main.webContents.executeJavaScript('document.querySelector("[data-testid=settings-open]").click()')
       await new Promise(resolve=>setTimeout(resolve,100))
+      const displayed = await main.webContents.executeJavaScript("Array.from(document.querySelector('[data-testid=model-select]').options, option => option.value)")
+      if (connection.catalog.models.some(item => !displayed.includes(item.model))) throw new Error('Model selector is missing catalog entries')
       await main.webContents.executeJavaScript(`(() => {const element=document.querySelector('[data-testid=model-select]');element.value=${JSON.stringify(preferences.model)};element.dispatchEvent(new Event('change',{bubbles:true}));})()`)
       await new Promise(resolve=>setTimeout(resolve,100))
       await main.webContents.executeJavaScript(`(() => {for(const [testid,value] of ${JSON.stringify([['effort-select',preferences.reasoningEffort],['speed-select',preferences.serviceTier]])}){const element=document.querySelector('[data-testid='+testid+']');element.value=value;element.dispatchEvent(new Event('change',{bubbles:true}));}})()`)

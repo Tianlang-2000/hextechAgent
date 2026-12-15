@@ -73,6 +73,10 @@ export class TaskInbox {
     this.scheduleReminder()
   }
 
+  get busyForUpdate() {
+    return Boolean(this.active || this.gitOperations.size || this.launching.size)
+  }
+
   get state(): InboxState {
     const demo = this.settings().mode === 'demo'
     const { projects, cards, usage, desktopCooldownUntil } = demo ? this.demo : this.data

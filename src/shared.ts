@@ -51,7 +51,17 @@ export interface DesktopCard { id: string; title: string; reason: string; projec
 export interface DesktopState {
   cards: DesktopCard[]; projects: { id: string; name: string }[]; expanded: boolean; selecting: boolean; reward: string;
 }
+export interface UpdateState {
+  current: string
+  version?: string
+  phase: 'idle' | 'checking' | 'current' | 'available' | 'downloading' | 'verifying' | 'ready' | 'installing' | 'error'
+  received?: number
+  total?: number
+  error?: string
+}
 export interface HextechAPI {
+  getUpdate(): Promise<UpdateState>
+  onUpdate(callback: (state: UpdateState, show: boolean) => void): () => void
   getReport(id: string): Promise<string>;
   getModels(): Promise<ModelCatalog>;
   onModels(callback: (catalog: ModelCatalog) => void): () => void;

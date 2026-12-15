@@ -4,3 +4,9 @@
 .preference-tools{display:flex;gap:12px}.preference-tools>button{display:flex;gap:5px;align-items:center;font-size:9px;color:#728e80}
 .report-history{margin-top:24px}.report-history .section-heading>button{color:#a9c9b5;font-size:11px}.history-row{width:100%;display:flex;align-items:center;gap:14px;text-align:left;padding:18px 14px;border-bottom:1px solid #ffffff12;border-radius:6px}.history-row:hover{background:#9bd4bf0b}.history-row>svg{flex-shrink:0;color:#9bbdac}.history-row>div{flex:1;min-width:0}.history-row strong{display:block;font-size:13px;font-weight:500}.history-row span{display:block;font-size:11px;color:#84998e;margin-top:7px;overflow-wrap:anywhere}.history-row small{font-size:10px;color:#8a9f94}.history-empty{padding:40px 10px;color:#8a9f94;text-align:center;line-height:1.8}
 .evidence{align-items:flex-start;flex-wrap:wrap}.evidence>div{flex:1;min-width:180px}.evidence p{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7;color:#a2b2b6}.evidence small{display:block;color:#82918b;margin-top:6px;line-height:1.6}
+
+.modal-backdrop.update-layer{z-index:1000}
+.modal.update-dialog{width:min(440px,92vw);height:auto;max-height:90vh}
+.update-dialog p{font-size:14px;line-height:1.7;overflow-wrap:anywhere}
+.update-dialog progress{width:100%;accent-color:#65d8ca}
+.window-actions button.update-badge{width:auto;padding:0 12px;gap:6px;color:#65d8ca;font-size:12px}

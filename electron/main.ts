@@ -2,8 +2,11 @@ import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, net,
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { mkdirSync, mkdtempSync } from 'node:fs'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { compareVersions, fetchVersion, releases } from './updates'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { AppUpdater } from './app-updater'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { createHash } from 'node:crypto'
 import { AgentEngine } from './engine'
 import { ConnectionManager } from './connection'
 import { DESKTOP_COOLDOWN_MS, TaskInbox } from './inbox'
@@ -104,32 +107,25 @@ async function quit() {
   connection.close()
   try { await stopWork() } finally { desktop.dispose(); app.quit() }
 }
-let checking: Promise<void> | undefined
-let manualCheck = false
-function checkUpdates(manual: boolean) {
-  manualCheck ||= manual
-  if (checking) return checking
-  checking = (async () => {
-    const current = app.getVersion()
-    const version = await fetchVersion(urlFetch).catch(() => undefined)
-    const newer = version && compareVersions(version, current) > 0
-    if (quitting || !main || main.isDestroyed() || (!manualCheck && !newer)) return
-    const message = !version ? '未能检查更新' : newer ? '发现新版本 v' + version : '当前已是最新版本'
-    const detail = '当前版本 v' + current + (newer
-      ? '。请下载新版 x64 安装包，从托盘退出海克斯后运行安装程序。'
-      : !version ? '。请检查网络后重试，或直接查看 GitHub 发布页。' : '。')
-    const result = await dialog.showMessageBox(main, {
-      type: version ? 'info' : 'warning', title: '海克斯 Agent · 检查更新', message, detail,
-      buttons: newer ? ['打开下载页', '稍后'] : !version ? ['查看发布页', '关闭'] : ['确定'],
-      cancelId: newer || !version ? 1 : 0,
+let updater: AppUpdater
+async function installUpdate() {
+  if (!app.isPackaged || testing || process.platform !== 'win32' || process.arch !== 'x64' || process.env.PORTABLE_EXECUTABLE_FILE) {
+    throw new Error('请在 Windows x64 安装版中更新')
+  }
+  if (inbox.busyForUpdate || ['thinking', 'executing'].includes(engine.state.status) || connection.state.status === 'login') {
+    throw new Error('请等当前任务、登录或同步完成后再安装')
+  }
+  await updater.install(async file => {
+    await stopWork()
+    if (quitting) throw new Error('程序正在退出')
+    const installer = spawn(file, ['/S', '--updated', '--force-run'], {
+      detached: true, stdio: 'ignore', windowsHide: true, cwd: path.dirname(file),
     })
-    if (result.response === 0 && (newer || !version)) {
-      await shell.openExternal(newer ? releases + '/tag/v' + version : releases)
-    }
-  })().finally(() => { checking = undefined; manualCheck = false })
-  return checking
+    await once(installer, 'spawn')
+    installer.unref()
+    await quit()
+  })
 }
-const urlFetch: typeof fetch = (url, init) => net.fetch(url.toString(), init)
 
 function createTray() {
   tray = new Tray(nativeImage.createFromPath(iconPath()).resize({ width: 24, height: 24 }))
@@ -139,7 +135,7 @@ function createTray() {
     { label: '恢复桌面横条', click: restoreDesktop },
     { label: '隐藏桌面横条', click: () => desktop.hide() },
     { type: 'separator' },
-    { label: '检查更新…', click: () => { showMain(); void checkUpdates(true).catch(console.error) } },
+    { label: '检查更新…', click: () => { showMain(); void updater.check(true) } },
     { label: '退出海克斯', click: () => void quit() },
   ]))
   tray.on('click', showMain)
@@ -176,6 +172,18 @@ function broadcastInbox(state: InboxState) {
 app.whenReady().then(async () => {
   const userDir = app.getPath('userData')
   await mkdir(userDir, { recursive: true })
+  const updateDir = path.join(userDir, 'updates')
+  const createUpdater = (request: typeof fetch) => new AppUpdater(app.getVersion(), updateDir, request, (state, show) => {
+    if (!main || main.isDestroyed() || quitting) return
+    main.webContents.send('hextech:update', state, show)
+    main.setProgressBar(state.phase === 'downloading' ? (state.total ? (state.received ?? 0) / state.total : 2) : -1)
+  })
+  updater = createUpdater((url, init) => net.fetch(url.toString(), init))
+  if (app.isPackaged && !testing) {
+    const cached = path.join(updateDir, `Hextech-Agent-Setup-${app.getVersion()}-x64.exe`)
+    setTimeout(() => void rm(cached, { force: true }).catch(() => {}), 30000).unref()
+  }
+  ipcMain.handle('hextech:update', () => updater.state)
   const demoRoot = path.join(userDir,'demo-workspace')
   await mkdir(demoRoot, { recursive: true })
   for (const [name,text] of Object.entries({
@@ -233,11 +241,17 @@ app.whenReady().then(async () => {
       if (!validId(id)) throw new Error('无效的项目或卡牌')
       return id
     }
+    if (updater.state.phase === 'installing') throw new Error('正在安装更新')
+    if (['check-updates', 'download-update', 'cancel-update', 'install-update'].includes(action) &&
+      (event.sender !== main?.webContents || event.senderFrame !== main.webContents.mainFrame)) throw new Error('请从主窗口更新')
     const legacy = engine.state.settings.experience === 'legacy'
     if (!legacy && ['start', 'choose', 'next', 'deeper', 'reports-refresh', 'report', 'folder'].includes(action)) throw new Error('请先启用文件巡检模式')
     if (legacy && action.startsWith('inbox-')) throw new Error('请先关闭文件巡检模式')
     switch(action) {
-      case 'check-updates': await checkUpdates(true); break
+      case 'check-updates': await updater.check(true); break
+      case 'download-update': void updater.download(); break
+      case 'cancel-update': updater.cancel(); break
+      case 'install-update': await installUpdate(); break
       case 'desktop-toggle':
         if (desktop.isSender('summon', event.sender.id) || desktop.isSender('deck', event.sender.id)) desktop.toggle()
         break
@@ -390,7 +404,7 @@ app.whenReady().then(async () => {
   screen.on('display-removed', () => desktop.render())
   main.once('ready-to-show', () => main?.show())
   await load(main)
-  if (app.isPackaged && !testing) void checkUpdates(false).catch(console.error)
+  if (app.isPackaged && !testing) void updater.check(false)
   if (inboxSmoke) {
     try {
       const until = Date.now() + 20_000
@@ -473,6 +487,18 @@ app.whenReady().then(async () => {
       await page.executeJavaScript("window.hextech.action('settings', { experience: 'inbox' })")
       await waitFor('Boolean(document.querySelector("[data-testid=task-card]"))')
       if (engine.state.settings.allowWrite || engine.state.status !== 'stopped') throw new Error('Inspection remained enabled')
+      // Exercise the real IPC and download UI without installing anything or contacting GitHub.
+      const bytes = 'update smoke fixture'
+      updater = createUpdater(async url => {
+        if (String(url).endsWith('.atom')) return new Response('<feed><link href="https://github.com/Tianlang-2000/hextechAgent/releases/tag/v99.0.0"/></feed>')
+        if (String(url).endsWith('.txt')) return new Response(createHash('sha256').update(bytes).digest('hex') + '  Hextech-Agent-Setup-99.0.0-x64.exe')
+        return new Response(bytes)
+      })
+      await page.executeJavaScript("window.hextech.action('check-updates')")
+      await waitFor('document.querySelector(".update-dialog .run-button")?.textContent.includes("下载更新")')
+      await page.executeJavaScript('document.querySelector(".update-dialog .run-button").click()')
+      await waitFor('document.querySelector(".update-dialog .run-button")?.textContent.includes("安装并重启")')
+      await capture(main, 'update-ready.png')
       quitting = true
       await stopWork()
       app.exit(0)
@@ -554,6 +580,7 @@ app.whenReady().then(async () => {
   }
 }).catch(error => { console.error(error); app.exit(1) })
 app.on('before-quit', () => {
+  updater?.cancel()
   quitting = true
   desktop?.dispose()
   if (tray && !tray.isDestroyed()) tray.destroy()

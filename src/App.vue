@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { Activity, ArrowDownToLine, ArrowRight, Check, ChevronRight, CircleHelp, Code2, Cpu, FileText, Folder, Hexagon, Layers3, LoaderCircle, Minus, Monitor, Pause, Play, Radar, Settings2, ShieldCheck, Sparkles, WandSparkles, X, Zap } from '@lucide/vue'
-import type { AgentState, ConnectionState, InboxState, ModelCatalog } from './shared'
+import type { AgentState, ConnectionState, InboxState, ModelCatalog, UpdateState } from './shared'
 import ModelPreferences from './components/ModelPreferences.vue'
 import TaskInbox from './components/TaskInbox.vue'
 import { effortLabel, speedLabel, supportsEffort, supportsTier } from './generation-options'
@@ -11,10 +11,16 @@ const state = ref<AgentState>({ status:'idle', settings:{ mode:'demo',root:'',ex
 const inbox = ref<InboxState>({ projects:[],cards:[],candidates:[],status:'idle',message:'',running:false,quotaRemaining:null,dailyCalls:0 })
 const isLegacy = computed(() => state.value.settings.experience === 'legacy')
 const settingsOpen = ref(false)
-const checkingUpdates = ref(false)
-async function checkUpdates() {
-  checkingUpdates.value = true
-  try { await action('check-updates') } finally { checkingUpdates.value = false }
+const update = ref<UpdateState>({ current: '', phase: 'idle' })
+const updateOpen = ref(false)
+let unsubscribeUpdate: (()=>void)|undefined
+const updateTitle = computed(() => ({
+  idle: '版本更新', checking: '正在检查更新…', current: '当前已是最新版本', available: '发现新版本',
+  downloading: '正在下载更新', verifying: '正在校验安装包', ready: '更新已就绪', installing: '正在准备重启…', error: '更新未完成',
+})[update.value.phase])
+const mb = (bytes = 0) => (bytes / 1048576).toFixed(1) + ' MB'
+async function installUpdate() {
+  if (!await action('install-update')) updateOpen.value = false
 }
 const reportOpen = ref(false)
 const historicalReport = ref('')
@@ -111,6 +117,14 @@ async function startConnected() {
 }
 onMounted(async()=>{
   if (window.hextech) {
+    if (!overlay) {
+      unsubscribeUpdate = window.hextech.onUpdate((next, show) => {
+        update.value = next
+        if (show) updateOpen.value = true
+      })
+      update.value = await window.hextech.getUpdate()
+      if (['available','ready'].includes(update.value.phase)) updateOpen.value = true
+    }
     unsubscribe=window.hextech.onState(value=>{state.value=value})
     state.value=await window.hextech.getState()
     unsubscribeInbox=window.hextech.onInbox(value=>{inbox.value=value})
@@ -125,15 +139,15 @@ onMounted(async()=>{
     if (!overlay && !isLegacy.value && state.value.settings.mode === 'demo' && state.value.settings.onboardingDone) await action('inbox-demo')
   }
 })
-onUnmounted(()=>{unsubscribe?.();unsubscribeInbox?.();unsubscribeConnection?.();unsubscribeModels?.();clearTimeout(toastTimer)})
+onUnmounted(()=>{unsubscribeUpdate?.();unsubscribe?.();unsubscribeInbox?.();unsubscribeConnection?.();unsubscribeModels?.();clearTimeout(toastTimer)})
 </script>
 
 <template>
   <div :class="['app-shell',{floating:overlay}]">
     <header class="titlebar">
-      <div class="brand"><span class="brand-mark"><Hexagon :size="23"/><span>H</span></span><strong>HEXTECH <em>AGENT</em></strong><span class="version">0.4</span></div>
+      <div class="brand"><span class="brand-mark"><Hexagon :size="23"/><span>H</span></span><strong>HEXTECH <em>AGENT</em></strong><span class="version">{{ update.current }}</span></div>
       <div class="title-center"><span class="tiny-dot"/> {{ state.settings.mode==='demo' ? '演示空间' : 'CODEX · 本机连接' }}</div>
-      <div class="window-actions"><button v-if="overlay" title="收起卡牌" @click="action('hide-overlay')"><Minus :size="17"/></button><button v-else title="最小化" @click="action('minimize')"><Minus :size="17"/></button><button class="close-window" :title="overlay ? '收起卡牌' : '关闭到系统托盘'" @click="action(overlay ? 'hide-overlay' : 'close')"><X :size="18"/></button></div>
+      <div class="window-actions"><button v-if="!overlay && ['ready','downloading','available','verifying'].includes(update.phase)" class="update-badge" @click="updateOpen=true"><ArrowDownToLine :size="14"/> {{ update.phase==='ready' ? '安装并重启' : updateTitle }}</button><button v-if="overlay" title="收起卡牌" @click="action('hide-overlay')"><Minus :size="17"/></button><button v-else title="最小化" @click="action('minimize')"><Minus :size="17"/></button><button class="close-window" :title="overlay ? '收起卡牌' : '关闭到系统托盘'" @click="action(overlay ? 'hide-overlay' : 'close')"><X :size="18"/></button></div>
     </header>
 
     <TaskInbox v-if="!isLegacy" :state="inbox" :demo="state.settings.mode==='demo'" :overlay="overlay" :scheduled="state.settings.rescanMinutes!==0" :action="action" @settings="settingsOpen=true"/>
@@ -201,7 +215,7 @@ onUnmounted(()=>{unsubscribe?.();unsubscribeInbox?.();unsubscribeConnection?.();
     </div>
 
     <div v-if="welcomeOpen" class="modal-backdrop"><section class="modal welcome-modal"><div class="welcome-brand"><Hexagon :size="58" :stroke-width="1"/><Sparkles :size="23"/></div><div class="eyebrow">WELCOME TO HEXTECH</div><h2>准备好了，轻松开始。</h2><p class="modal-intro">{{ isLegacy ? "体验从文件巡检到选择方案的完整流程。" : "看看海克斯如何从会话进度中发现待办，再把你选中的卡牌交给 Codex。" }}</p><div class="welcome-steps"><span><Check :size="14"/> 安装已经完成</span><span><ShieldCheck :size="14"/> 默认只读，不改你的文件</span><span><Monitor :size="14"/> 下次双击桌面图标即可打开</span></div><button class="run-button welcome-primary" data-testid="welcome-demo" :disabled="pending" @click="startDemo"><Play :size="16"/>先体验一下 <span>无需登录 · 不消耗额度</span></button><button class="welcome-connect" :disabled="pending" @click="connectFromWelcome">连接我的 ChatGPT <ArrowRight :size="15"/></button><p class="welcome-note">真实分析需要登录有 Codex 使用权限的账号。</p></section></div>
-    <div v-if="settingsOpen" class="modal-backdrop" @click.self="settingsOpen=false"><section class="modal"><div class="modal-heading"><h2>连接与设置</h2><button class="icon-button" @click="settingsOpen=false"><X :size="19"/></button></div><div class="setting-toggle"><div><strong>版本更新</strong><small>安装版启动时检查 GitHub 发布版本</small></div><button class="secondary-button" :disabled="checkingUpdates" @click="checkUpdates">{{ checkingUpdates ? '正在检查…' : '检查更新' }}</button></div><label>运行模式</label><div class="mode-selector"><button :class="{selected:state.settings.mode==='demo'}" :disabled="settingsLocked||connecting" @click="selectMode('demo')"><Sparkles :size="17"/><strong>演示模式</strong><small>示例卡牌 · 无需登录</small></button><button :class="{selected:state.settings.mode==='codex'}" :disabled="settingsLocked||connecting" @click="selectMode('codex')"><Cpu :size="17"/><strong>Codex 模式</strong><small>连接 ChatGPT 账号</small></button></div>
+    <div v-if="settingsOpen" class="modal-backdrop" @click.self="settingsOpen=false"><section class="modal"><div class="modal-heading"><h2>连接与设置</h2><button class="icon-button" @click="settingsOpen=false"><X :size="19"/></button></div><div class="setting-toggle"><div><strong>版本更新</strong><small>当前版本 v{{ update.current }} · {{ updateTitle }}</small></div><button class="secondary-button" @click="action('check-updates')">检查更新</button></div><label>运行模式</label><div class="mode-selector"><button :class="{selected:state.settings.mode==='demo'}" :disabled="settingsLocked||connecting" @click="selectMode('demo')"><Sparkles :size="17"/><strong>演示模式</strong><small>示例卡牌 · 无需登录</small></button><button :class="{selected:state.settings.mode==='codex'}" :disabled="settingsLocked||connecting" @click="selectMode('codex')"><Cpu :size="17"/><strong>Codex 模式</strong><small>连接 ChatGPT 账号</small></button></div>
     <div v-if="state.settings.mode==='codex'" :class="['connection-panel',connection.status]" aria-live="polite"><div class="connection-heading"><LoaderCircle v-if="connecting" class="spin" :size="18"/><Check v-else-if="connection.status==='ready'" :size="18"/><Cpu v-else :size="18"/><strong>{{ connection.status==='ready'?(connection.email||'账号已连接'):'ChatGPT 账号连接' }}</strong></div><p>{{ connection.message }}</p><div class="connection-actions"><button v-if="connection.status!=='ready'&&connection.status!=='login'" class="run-button" :disabled="connecting||settingsLocked" @click="action('login')">登录 ChatGPT <ArrowRight :size="14"/></button><button v-if="connection.status==='login'" class="secondary-button" @click="action('cancel-login')">取消登录</button><button class="connection-retry" :disabled="connecting||settingsLocked" @click="action('connection-check')">重新检查</button></div><small>连接组件已随安装包提供。登录在浏览器中完成，无需命令行。</small></div>
     <p class="setting-note">{{ state.settings.mode==='codex' ? (isLegacy ? '文件巡检会将所选目录的文件节选交给 Codex 分析，并使用账号额度。' : '海克斯会将所选项目的会话节选和项目笔记交给 Codex 分析，并使用账号额度。') : '演示不调用模型。' }}</p>
     <ModelPreferences v-model:model="model" v-model:effort="effort" v-model:tier="tier" :catalog="catalog" :disabled="settingsLocked||connecting" @refresh="action('models-refresh')"/>
@@ -212,6 +226,28 @@ onUnmounted(()=>{unsubscribe?.();unsubscribeInbox?.();unsubscribeConnection?.();
     <div class="setting-toggle"><div><strong>文件巡检模式</strong><small>可选 · 开启后切换到单目录巡检，关闭后返回任务卡牌</small></div><button :disabled="settingsLocked||connecting" :class="['toggle',{on:isLegacy}]" role="switch" :aria-checked="isLegacy" aria-label="文件巡检模式" @click="selectExperience(isLegacy ? 'inbox' : 'legacy')"><i/></button></div>
     <p v-if="settingsLocked" class="setting-note">先暂停同步或巡检，即可修改设置。</p><div class="modal-actions"><button class="secondary-button" @click="settingsOpen=false">关闭</button><button v-if="state.settings.mode==='codex'&&connection.status==='ready'" class="run-button" :disabled="settingsLocked||connecting||invalidPreferences" @click="startConnected"><Play :size="15"/>{{ isLegacy ? '开始真实巡检' : '进入项目空间' }}</button><button data-testid="settings-save" class="run-button" :disabled="settingsLocked||connecting||invalidPreferences" @click="saveSettings"><Check :size="15"/>保存设置</button></div></section></div>
     <div v-if="reportOpen" class="modal-backdrop" @click.self="reportOpen=false"><section class="modal report-modal"><div class="modal-heading"><h2>执行报告</h2><button class="icon-button" @click="reportOpen=false"><X :size="19"/></button></div><pre>{{ reportLoading ? '正在读取报告…' : reportText }}</pre><div class="modal-actions"><button class="run-button" @click="action('report',historicalId || undefined)"><ArrowDownToLine :size="16"/>打开报告文件</button></div></section></div>
+    <div v-if="updateOpen && !overlay" class="modal-backdrop update-layer">
+      <section class="modal update-dialog" role="dialog" aria-modal="true" aria-labelledby="update-title">
+        <div class="modal-heading"><h2 id="update-title" aria-live="polite">{{ updateTitle }}</h2>
+          <button v-if="update.phase!=='installing'" class="icon-button" title="收起" @click="updateOpen=false"><X :size="18"/></button>
+        </div>
+        <p class="modal-intro">海克斯 Agent · v{{ update.current }} <strong v-if="update.version"> → v{{ update.version }}</strong></p>
+        <p v-if="update.phase==='available'">从 GitHub 下载 Windows x64 安装包。下载期间可以继续使用海克斯。</p>
+        <template v-else-if="update.phase==='downloading'">
+          <progress :value="update.total ? update.received : undefined" :max="update.total" aria-label="下载进度"/>
+          <p>{{ mb(update.received) }}<span v-if="update.total"> / {{ mb(update.total) }} · {{ Math.floor(100*(update.received || 0)/update.total) }}%</span></p>
+        </template>
+        <p v-else-if="update.phase==='ready'">安装包已通过 SHA-256 校验。请先保存编辑中的内容。重启会暂停同步和巡检，保留已保存的设置、卡牌和项目记录。</p>
+        <p v-else-if="update.phase==='error'" role="alert">{{ update.error }}</p>
+        <div class="modal-actions">
+          <button v-if="update.phase==='downloading'" class="secondary-button" @click="action('cancel-update')">取消下载</button>
+          <button v-if="update.phase!=='installing'" class="secondary-button" @click="updateOpen=false">{{ update.phase==='downloading' ? '后台下载' : ['ready','available'].includes(update.phase) ? '稍后' : '关闭' }}</button>
+          <button v-if="update.phase==='available' || (update.phase==='error' && update.version)" class="run-button" @click="action('download-update')">{{ update.phase==='error' ? '重新下载' : '下载更新' }}</button>
+          <button v-else-if="update.phase==='error'" class="run-button" @click="action('check-updates')">重试</button>
+          <button v-if="update.phase==='ready'" class="run-button" @click="installUpdate">安装并重启</button>
+        </div>
+      </section>
+    </div>
     <div v-if="toast" class="toast"><CircleHelp :size="16"/>{{ toast }}</div>
   </div>
 </template>

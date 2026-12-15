@@ -1,6 +1,12 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { AgentState, ConnectionState, DesktopState, HextechAPI, InboxState, ModelCatalog } from '../src/shared'
 const api: HextechAPI = {
+  getUpdate: () => ipcRenderer.invoke('hextech:update'),
+  onUpdate: callback => {
+    const listener = (_event: unknown, ...args: Parameters<typeof callback>) => callback(...args)
+    ipcRenderer.on('hextech:update', listener)
+    return () => ipcRenderer.removeListener('hextech:update', listener)
+  },
   getReport: id => ipcRenderer.invoke('hextech:report',id),
   getModels: () => ipcRenderer.invoke('hextech:models'),
   onModels: callback => {

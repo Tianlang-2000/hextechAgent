@@ -42,6 +42,7 @@ export interface TaskCard {
 export interface ProjectCandidate { root: string; name: string }
 export interface ThreadCandidate { id: string; name: string; updatedAt: number; cwd?: string }
 export interface InboxState {
+  lastSyncError?: string
   projects: InboxProject[]; cards: TaskCard[]; candidates: ProjectCandidate[];
   status: 'idle' | 'syncing' | 'waiting' | 'error'; message: string; running: boolean;
   updatedAt?: number; quotaRemaining: number | null; dailyCalls: number;

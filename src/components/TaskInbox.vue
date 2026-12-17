@@ -174,7 +174,7 @@ async function runGitAction(name: string, payload: unknown = gitCardId.value) {
     <main class="inbox-main">
       <div class="inbox-heading">
         <div class="inbox-heading-text">
-          <p v-if="!overlay" class="inbox-caption"><span :class="['live-dot', { off: !state.running }]"/> {{ demo ? '演示空间' : state.running ? 'Codex · 自动同步中' : 'Codex · 本机' }}</p>
+          <p v-if="!overlay" class="inbox-caption"><span :class="['live-dot', { off: !state.running || state.status === 'error' }]"/> {{ demo ? '演示空间' : state.status === 'error' ? (state.running ? '同步失败 · 已安排重试' : '同步失败') : state.status === 'syncing' ? 'Codex · 正在同步' : state.running ? 'Codex · 自动同步已开启' : 'Codex · 本机' }}</p>
           <h1>{{ overlay ? '海克斯待办' : heading }}</h1>
           <p v-if="!overlay && projectMap.get(active)" class="project-location" :title="projectMap.get(active)?.root">{{ projectMap.get(active)?.root }}</p>
         </div>
@@ -197,6 +197,10 @@ async function runGitAction(name: string, payload: unknown = gitCardId.value) {
         <small v-if="state.dailyCalls">今日分析 {{ state.dailyCalls }} 次 <span v-if="state.quotaRemaining !== null">· 额度 {{ Math.round(state.quotaRemaining) }}%</span></small>
       </div>
 
+      <details v-if="!demo && !overlay && state.lastSyncError" class="sync-debug">
+        <summary>最近一次同步失败 · 查看调用栈和状态</summary>
+        <pre>{{ state.lastSyncError }}</pre>
+      </details>
       <div v-if="visible.length" class="inbox-grid">
         <article v-for="card in visible" :key="card.id" :class="['task-card', `task-${card.route}`]" data-testid="task-card">
           <div class="task-card-top"><span class="task-mark"><Hexagon :size="33" :stroke-width="1"/><Sparkles :size="14"/></span><span>{{ projectName(card) }}</span><small>{{ card.status === 'ready' ? destinations[card.route] : card.status === 'handed-off' && card.target?.progress ? progressLabels[card.target.progress] : labels[card.status] }}</small></div>
@@ -353,6 +357,9 @@ async function runGitAction(name: string, payload: unknown = gitCardId.value) {
 .project-tools { margin-bottom: 18px; }
 .project-location, .card-directory { margin: 9px 0 0; color: #aeb5b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
 .sync-summary { display: flex; justify-content: space-between; gap: 12px; padding: 11px 14px; color: #9ec4c7; border: 1px solid #27383b; border-radius: 8px; margin-bottom: 17px; background: #122024; font-size: 13px; }
+.sync-debug { color:#d6bda6; margin-bottom:16px; font-size:13px }
+.sync-debug summary { cursor:pointer }
+.sync-debug pre { user-select:text; padding:12px; max-height:240px; overflow:auto; background:#101417; line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere }
 .sync-summary.failed { color: #f1b6a5; background: #2c1d1c; border-color: #593733; }
 .sync-summary small { white-space: nowrap; align-self: center; }
 .inbox-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 325px), 1fr)); gap: 15px; align-items: stretch; }

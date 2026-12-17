@@ -14,6 +14,7 @@ import { directoryKey, validId } from './inbox-codex'
 import { validCommit } from './inbox-git'
 import { DesktopCards, type DesktopSurface } from './desktop-cards'
 import type { Settings, AgentState, InboxState } from '../src/shared'
+process.setSourceMapsEnabled?.(true)
 const dirname = path.dirname(fileURLToPath(import.meta.url))
 let main: BrowserWindow | null = null
 let overlay: BrowserWindow | null = null

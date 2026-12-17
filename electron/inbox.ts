@@ -606,8 +606,17 @@ export class TaskInbox {
     this.publish()
     let inspected = 0
     let newCards = 0
+    const started = Date.now()
+    const trace: string[] = []
+    const step = (event: string) => {
+      trace.push(`+${Date.now() - started}ms ${event}`)
+      if (trace.length > 60) trace.shift()
+    }
+    client.onRequest = step
+    step('TaskInbox.scan → syncing')
     try {
       const projects = this.data.projects.filter(project => !project.inactive)
+      step(`项目数=${projects.length}  模型=${settings.model || '默认'}`)
       const excluded = new Set(this.data.projects.filter(project => project.inactive).map(project => directoryKey(project.root)))
       for (const card of this.data.cards) {
         if (card.target?.workspace?.base && excluded.has(directoryKey(card.target.workspace.projectRoot))) excluded.add(directoryKey(card.target.cwd))
@@ -623,10 +632,12 @@ export class TaskInbox {
       const analysisRoot = path.join(this.home, 'card-analysis')
       await mkdir(analysisRoot, { recursive: true })
       check()
+      step('连接 Codex')
       const account = await client.connect(settings.executable, { allowSignedOut: true, cwd: analysisRoot })
       check()
       const threads = await listLocalThreads(client, roots, 4)
       check()
+      step(`关联草稿及核对执行状态  会话数=${threads.length}`)
       await this.reconcileDrafts(client, threads, check)
       await this.trackExecutions(client, threads, check)
       check()
@@ -683,6 +694,7 @@ export class TaskInbox {
           })
           check()
           inspected++
+          step(`分析第 ${inspected} 个会话`)
           const result = parseReview(await client.run(analysisRoot, reviewPrompt(project.notes, excerpts, previous, thread.id), {
             model, reasoningEffort: settings.reasoningEffort, serviceTier: settings.serviceTier,
             ephemeral: true, signal: controller.signal, schema: reviewSchema, config,
@@ -733,6 +745,15 @@ export class TaskInbox {
       if (controller.signal.aborted) return
       this.details.status = 'error'
       this.details.message = (error as Error).message
+      step(`syncing → error  running=${this.details.running}  inspected=${inspected}  newCards=${newCards}`)
+      this.details.lastSyncError = [
+        new Date(started).toISOString(), ...trace,
+        error instanceof Error ? error.stack || error.message : String(error),
+      ].join('\n')
+      console.error('[Hextech sync]', this.details.lastSyncError)
+      if (/workspace routing discovery timed out/i.test(this.details.message)) {
+        this.details.message = 'Codex 工作区路由查询超时，本轮同步未完成。可点击刷新重试。'
+      }
     } finally {
       client.close()
       if (controller.signal.aborted) { this.details.status = 'idle'; this.details.message = ''; this.publish() } else {

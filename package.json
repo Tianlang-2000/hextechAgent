@@ -20,6 +20,7 @@
     "build": "vue-tsc --noEmit && vite build",
     "test": "tsx --test tests/*.test.ts",
     "check:codex": "tsx tests/connection-check.ts",
+    "debug:sync": "tsx scripts/debug-sync.ts",
     "test:desktop": "npm run build && electron . --smoke-test",
     "test:inbox": "npm run build && electron . --smoke-inbox",
     "start": "electron .",

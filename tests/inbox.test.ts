@@ -371,3 +371,32 @@ test('removed projects cannot be reintroduced by pending drafts; re-adding resum
   await inbox.sync()
   assert.equal(inbox.state.cards.find(item => item.id === card.id)?.target?.threadId, newId)
 })
+
+test('routing timeout retains the RPC caller and scheduler state without dispatching a task', async t => {
+  const { inbox, fake } = await scenario(t)
+  const wire = new CodexClient()
+  const transport = wire as unknown as { send(payload: { id: number }): void; receive(payload: unknown): void }
+  transport.send = ({ id }) => queueMicrotask(() => transport.receive({
+    id, error: { code: -32000, message: 'workspace routing discovery timed out' },
+  }))
+  fake.connect = async () => {
+    wire.onRequest = fake.onRequest
+    return wire.request('account/read', { privateInput: 'never-print-this' })
+  }
+  const log = t.mock.method(console, 'error', () => {})
+  t.after(() => inbox.stop())
+  await inbox.start()
+  const { status, running, lastSyncError, message } = inbox.state
+  assert.equal(status, 'error')
+  assert.equal(running, true)
+  assert.equal(fake.calls, 0)
+  assert.match(message, /路由查询超时/)
+  assert.match(lastSyncError!, /account\/read FAILED/)
+  assert.match(lastSyncError!, /CodexRPCError\(-32000\)/)
+  assert.match(lastSyncError!, /TaskInbox.scan/)
+  assert.doesNotMatch(lastSyncError!, /never-print-this/)
+  assert.equal(log.mock.callCount(), 1)
+  await inbox.stop()
+  assert.equal(inbox.state.running, false)
+  assert.equal(inbox.state.status, 'idle')
+})

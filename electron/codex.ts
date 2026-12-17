@@ -53,6 +53,7 @@ export class CodexClient {
   private active: { thread: string; resolve: (value: string) => void; reject: (error: Error) => void; text: string; timer: ReturnType<typeof setTimeout> } | null = null
   onQuota: (value: any) => void = () => {}
   onProgress: (value: string) => void = () => {}
+  onRequest: (event: string) => void = () => {}
   onLogin: (value: { loginId: string | null; success: boolean; error?: string | null }) => void = () => {}
 
   async connect(executable = '', options: { allowSignedOut?: boolean; cwd?: string } = {}) {
@@ -86,20 +87,38 @@ export class CodexClient {
     if (!this.child || !this.child.stdin.writable) throw new Error('Codex 尚未连接')
     this.child.stdin.write(JSON.stringify(message) + '\n')
   }
-  request(method: string, params: unknown = {}): Promise<any> {
-    return new Promise((resolve, reject) => {
-      const id = this.nextId++
+  async request(method: string, params: unknown = {}): Promise<any> {
+    const id = this.nextId++
+    const started = Date.now()
+    const label = `RPC #${id} ${method}`
+    // Capture the caller before the response arrives on the stdio event loop.
+    const caller = new Error(label)
+    this.onRequest(label + ' start')
+    const pending = new Promise<any>((resolve, reject) => {
       const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`Codex 请求超时：${method}`)) }, 30000)
       this.pending.set(id, { resolve, reject, timer })
       try { this.send({ id, method, params }) } catch (error) { clearTimeout(timer); this.pending.delete(id); reject(error) }
     })
+    try {
+      const result = await pending
+      this.onRequest(`${label} OK ${Date.now() - started}ms`)
+      return result
+    } catch (error) {
+      this.onRequest(`${label} FAILED ${Date.now() - started}ms`)
+      if (error instanceof Error) error.stack = `${error.stack}\n请求发起位置\n${caller.stack}`
+      throw error
+    }
   }
   private receive(message: any) {
     if (message.id !== undefined && !message.method) {
       const pending = this.pending.get(message.id)
       if (!pending) return
       clearTimeout(pending.timer); this.pending.delete(message.id)
-      if (message.error) pending.reject(new Error(message.error.message || JSON.stringify(message.error)))
+      if (message.error) {
+        const error = new Error(message.error.message || 'Codex 请求失败')
+        if (typeof message.error.code === 'number') error.name = `CodexRPCError(${message.error.code})`
+        pending.reject(error)
+      }
       else pending.resolve(message.result)
       return
     }

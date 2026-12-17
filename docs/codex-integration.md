@@ -47,9 +47,10 @@ npm run check:codex -- --analyze
 ## 待办卡牌协议
 
 - `thread/list` 按工作目录、更新时间和本机来源读取会话元数据。项目目录建议使用同一 `cwd` 字符串匹配，优先复用桌面项目主目录。
-- `thread/turns/list` 读取有限页数的历史。分析输入限于已完成回合的用户文字和助手回复，并限制节选总长度。原始完整历史不写入海克斯的卡牌库。
+- `thread/turns/list` 每个会话最多读取最近 3 页，每页 12 轮。最新消息优先，单条最多 8000 个 UTF-16 代码单元，合计最多 32000，超长消息保留头尾。历史读取不修改原始对象。每个项目最多保存 100 份会话摘要。分析输入限于已完成回合的用户文字和助手回复，并限制节选总长度。原始完整历史不写入海克斯的卡牌库。
 - 临时 `thread/start` 和带 `outputSchema` 的 `turn/start` 在应用数据目录生成卡牌。回合使用只读沙箱，关闭用于文件执行的 shell 工具、网络工具、连接应用和已配置的 MCP 服务，并校验依据是否确实出现在所给节选中。出牌用的上下文由海克斯的项目笔记和会话节选提供。模型留空时，选择 `model/list` 中的默认模型。
-- 接续原会话使用官方的 `codex://threads/<id>` 桌面链接，打开前通过 `thread/read` 核对目标目录。新任务使用 `codex://threads/new?path=...&prompt=...` 打开原生草稿。海克斯复制可编辑的任务指令，发送后的执行归 Codex 管理。
+- 确认执行后，先检查会话是否空闲和工作目录是否匹配，再用 `thread/resume` 接续或 `thread/start` 新建。只发送一次 `turn/start`，记录回合 ID，停止时使用 `turn/interrupt`。运行中断后不自动重发。
+- 仅打开草稿时，接续原会话使用官方的 `codex://threads/<id>` 桌面链接，打开前通过 `thread/read` 核对目标目录。新任务使用 `codex://threads/new?path=...&prompt=...` 打开原生草稿。海克斯复制可编辑的任务指令，发送后的执行归 Codex 管理。
 - 新草稿在同一目录里只有一个首条用户消息完全匹配的新会话时，海克斯保存它的 ID。可在卡牌记录内手动关联其他同目录会话。
 
 [App Server 协议](https://learn.chatgpt.com/docs/app-server) · [桌面会话链接](https://learn.chatgpt.com/docs/reference/commands#deep-links)

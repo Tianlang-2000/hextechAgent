@@ -141,7 +141,7 @@ function createTray() {
   ]))
   tray.on('click', showMain)
 }
-async function stopWork() { await Promise.all([engine.stop(), inbox.stop()]) }
+async function stopWork() { await Promise.all([engine.stop(), inbox.shutdown()]) }
 function showOverlay() {
   if (quitting) return
   if (!overlay) {
@@ -264,7 +264,17 @@ app.whenReady().then(async () => {
         const projectId = payload?.projectId === undefined ? undefined : requireId(payload.projectId)
         const card = desktop.begin(requireId(payload?.id))
         try {
-          await inbox.handoff(card.id, card.prompt, projectId, payload?.standalone === true, true)
+          let write = false
+          if (engine.state.settings.mode !== 'demo') {
+            const answer = await dialog.showMessageBox({
+              type: 'question', title: '执行卡牌', message: card.title,
+              detail: card.prompt + '\n\n将直接调用 Codex 并使用额度。写入仅限任务工作区，执行时禁止联网。',
+              buttons: ['取消', '只读执行', '允许写入并执行'], defaultId: 0, cancelId: 0,
+            })
+            if (answer.response === 0) { desktop.finish(); break }
+            write = answer.response === 2
+          }
+          await inbox.handoff(card.id, card.prompt, projectId, payload?.standalone === true, true, false, true, write)
           desktop.finish(card.title)
         } catch (error) {
           desktop.finish()
@@ -328,9 +338,21 @@ app.whenReady().then(async () => {
       case 'inbox-git-confirm': await inbox.confirmCardGit(requireId(payload?.id), requireId(payload?.confirmation)); break
       case 'inbox-git-recover': await inbox.recoverCardGit(requireId(payload)); break
       case 'inbox-git-history': await inbox.retryCardHistory(requireId(payload)); break
+      case 'inbox-memory-source': {
+        const threadId = requireId(payload)
+        if (!inbox.state.projects.some(p => p.memories?.some(item => item.threadId === threadId))) throw new Error('找不到会话')
+        await shell.openExternal('codex://threads/' + threadId)
+        break
+      }
+      case 'inbox-refresh-ideas':
+        await inbox.sync(payload === 'all' ? 'all' : requireId(payload)); break
+      case 'inbox-planning': await inbox.planningPreference(payload === true); break
+      case 'inbox-mute': await inbox.muteIdea(requireId(payload?.id), payload?.muted === true); break
+      case 'inbox-cancel-task': await inbox.cancelExecution(requireId(payload)); break
       case 'inbox-handoff': {
+        if (event.sender !== main?.webContents) throw new Error('请从主窗口确认执行')
         if (typeof payload?.prompt !== 'string') throw new Error('无效任务')
-        await inbox.handoff(requireId(payload.id), payload.prompt, payload.projectId === undefined ? undefined : requireId(payload.projectId), payload.standalone === true, false, payload.direct === true)
+        await inbox.handoff(requireId(payload.id), payload.prompt, payload.projectId === undefined ? undefined : requireId(payload.projectId), payload.standalone === true, false, payload.direct === true, payload.execute === true, payload.write === true)
         break
       }
       case 'inbox-folder': {
@@ -369,6 +391,7 @@ app.whenReady().then(async () => {
         const changedExecutable=clean.executable!==undefined&&clean.executable!==engine.state.settings.executable
         const changedView = (clean.mode !== undefined && clean.mode !== engine.state.settings.mode) ||
           (clean.experience !== undefined && clean.experience !== engine.state.settings.experience)
+        if ((changedView || changedExecutable) && inbox.state.executing?.length) throw new Error('请先等待或停止正在执行的卡牌')
         if (changedView || changedExecutable) {
           await stopWork()
           overlay?.hide()
@@ -395,6 +418,12 @@ app.whenReady().then(async () => {
     }
   })
   main = createWindow()
+  main.webContents.on('before-input-event', (event, input) => {
+    if (input.type === 'keyDown' && input.key === 'F12' && !input.isAutoRepeat) {
+      event.preventDefault()
+      main?.webContents.toggleDevTools()
+    }
+  })
   createTray()
   const onVisibilityChange = () => syncDesktop()
   main.on('show', onVisibilityChange)
@@ -442,9 +471,9 @@ app.whenReady().then(async () => {
       if (windowFor('deck')?.isVisible()) throw new Error('The bar opened cards without a click')
       await capture(summon, 'desktop-card-bar.png')
       await clickBar()
-      await waitUntil('render four cards', async () => {
+      await waitUntil('render three cards', async () => {
         const deck = windowFor('deck')
-        return Boolean(deck?.isVisible() && await deck.webContents.executeJavaScript('document.querySelectorAll("[data-testid=desktop-card]").length === 4'))
+        return Boolean(deck?.isVisible() && await deck.webContents.executeJavaScript('document.querySelectorAll("[data-testid=desktop-card]").length === 3'))
       })
       const deck = windowFor('deck')!
       await deck.webContents.executeJavaScript('Promise.all(document.getAnimations().map(animation => animation.finished.catch(() => {})))')

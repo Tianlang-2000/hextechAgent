@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { ArrowRight, ArrowUpRight, Clock3, Folder, FolderPlus, Hexagon, History, Link2, NotebookPen, Plus, RefreshCw, Settings2, Sparkles, X } from '@lucide/vue'
 import type { CardCommit, GitCardAction, GitPreview, InboxProject, InboxState, TaskCard, ThreadCandidate } from '../shared'
 
@@ -21,6 +21,12 @@ const editor = ref<TaskCard | null>(null)
 const draft = ref('')
 const destination = ref('')
 const direct = ref(false)
+const write = ref(false)
+const showAll = ref(false)
+const page = ref(0)
+const sections = { goals:'目标', decisions:'决定', done:'已完成', pending:'待办', problems:'障碍', opportunities:'可能的机会', rejected:'明确拒绝' } as const
+watch(active, () => { page.value = 0; showAll.value = false })
+const badge = (score: number) => score >= 90 ? '棱彩' : score >= 75 ? '金色' : '银色'
 const notebook = ref<InboxProject | null>(null)
 const notes = ref('')
 const linking = ref<TaskCard | null>(null)
@@ -36,14 +42,25 @@ const gitError = ref('')
 
 const projectMap = computed(() => new Map(props.state.projects.map(project => [project.id, project])))
 const ready = computed(() => props.state.cards.filter(card => card.status === 'ready'))
-const visible = computed(() => {
-  if (props.overlay) return ready.value.slice(0, 4)
+const pool = computed(() => {
+  if (props.overlay) return ready.value.slice(0, 3)
   if (active.value === 'history') return props.state.cards.filter(card => card.status !== 'ready')
   if (active.value === 'all') return ready.value
   if (active.value === 'standalone') return ready.value.filter(card => !card.projectId)
   return ready.value.filter(card => card.projectId === active.value)
 })
-const heading = computed(() => active.value === 'history' ? '卡牌记录' : active.value === 'standalone' ? '独立任务' : projectMap.value.get(active.value)?.name ?? '待决定')
+const compact = computed(() => !props.demo && !props.overlay && !['history','events','standalone'].includes(active.value))
+const visible = computed(() => {
+  if (!compact.value || showAll.value) return pool.value
+  const start = page.value * 3 < pool.value.length ? page.value * 3 : 0
+  return pool.value.slice(start, start + 3)
+})
+function reroll() {
+  if (pool.value.length > 3 && (page.value+1)*3 < pool.value.length) { page.value++; return }
+  page.value = 0
+  void perform('inbox-refresh-ideas', active.value)
+}
+const heading = computed(() => active.value === 'events' ? '运行记录' : active.value === 'history' ? '卡牌记录' : active.value === 'standalone' ? '独立任务' : projectMap.value.get(active.value)?.name ?? '待决定')
 const counts = computed(() => ready.value.reduce<Record<string, number>>((count, card) => {
   const id = card.projectId ?? 'standalone'
   count[id] = (count[id] ?? 0) + 1
@@ -68,16 +85,20 @@ function edit(card: TaskCard) {
   draft.value = card.prompt
   destination.value = ''
   direct.value = false
+  write.value = false
   editor.value = card
 }
 
-async function handoff() {
+async function handoff(execute = true) {
   if (!editor.value) return
   const id = editor.value.id
   if (await perform('inbox-handoff', {
-    id, prompt: draft.value, standalone: destination.value === 'standalone',
+    id, execute, write: write.value, prompt: draft.value, standalone: destination.value === 'standalone',
     projectId: destination.value && destination.value !== 'standalone' ? destination.value : undefined, direct: direct.value,
-  }, id)) editor.value = null
+  }, id)) {
+    editor.value = null
+    if (execute && !props.demo) active.value = 'history'
+  }
 }
 
 function editNotes(project: InboxProject) {
@@ -162,6 +183,7 @@ async function runGitAction(name: string, payload: unknown = gitCardId.value) {
       <button :class="['nav-item', { active: active === 'all' }]" @click="active = 'all'"><Hexagon :size="18"/> 待决定 <small>{{ ready.length }}</small></button>
       <button :class="['nav-item', { active: active === 'history' }]" @click="active = 'history'"><History :size="18"/> 卡牌记录 <small>{{ state.cards.length - ready.length }}</small></button>
       <button :class="['nav-item', { active: active === 'standalone' }]" @click="active = 'standalone'"><Sparkles :size="18"/> 独立任务 <small>{{ counts.standalone || 0 }}</small></button>
+      <button v-if="!demo" :class="['nav-item', { active: active === 'events' }]" @click="active='events'"><History :size="18"/> 运行记录</button>
       <div class="side-line"/>
       <div class="project-label"><span>项目</span><button v-if="!demo" class="icon-button" title="管理项目" data-testid="inbox-projects" @click="showProjects = true"><FolderPlus :size="17"/></button></div>
       <button v-for="project in state.projects" :key="project.id" :title="project.root" :class="['nav-item', 'project-nav', { active: active === project.id }]" @click="active = project.id">
@@ -201,10 +223,45 @@ async function runGitAction(name: string, payload: unknown = gitCardId.value) {
         <summary>最近一次同步失败 · 查看调用栈和状态</summary>
         <pre>{{ state.lastSyncError }}</pre>
       </details>
+      <section v-if="active === 'events'" class="sync-debug">
+        <p>最近 120 条 · F12 打开页面开发者工具。同步失败时可在上方查看主进程调用栈。</p>
+        <p v-if="!state.events?.length">还没有运行记录。</p>
+        <details v-for="(entry,index) in state.events" :key="index + entry" class="run-entry">
+          <summary>{{ entry.split('\n')[0] }}</summary><pre>{{ entry }}</pre>
+        </details>
+      </section>
+      <template v-else>
+      <details v-if="projectMap.has(active) && !demo" class="sync-debug">
+        <summary>项目记忆 · {{ projectMap.get(active)?.memories?.length || 0 }} 份会话摘要</summary>
+        <div v-for="memory in projectMap.get(active)?.memories" :key="memory.threadId" class="run-entry">
+          <strong>{{ memory.name }}</strong> · {{ stamp(memory.updatedAt * 1000) }} · {{ memory.coverage }}
+          <template v-for="(label,key) in sections" :key="key">
+            <p v-if="memory[key].length">{{ label }} · {{ memory[key].join(' / ') }}</p>
+          </template>
+          <button class="text-action" @click="action('inbox-memory-source',memory.threadId)">打开原会话</button>
+        </div>
+      </details>
+      <div v-if="compact" class="project-tools plan-tools">
+        <button v-if="pool.length > 3" class="text-action" @click="showAll=!showAll; page=0">{{ showAll ? '三张一组' : '全部 ' + pool.length + ' 张' }}</button>
+        <button v-if="!showAll" class="secondary-button" :disabled="!!busy || state.status==='syncing'" @click="reroll">{{ (page+1)*3 < pool.length ? '换一批' : 'AI 换一批' }}</button>
+        <button class="text-action" @click="action('inbox-planning',!state.pausedPlanning)">{{ state.pausedPlanning ? '恢复主动规划' : '暂停主动规划' }}</button>
+        <small>AI 规划使用额度 · 仅生成建议，选中确认后执行</small>
+      </div>
       <div v-if="visible.length" class="inbox-grid">
-        <article v-for="card in visible" :key="card.id" :class="['task-card', `task-${card.route}`]" data-testid="task-card">
+        <article v-for="card in visible" :key="card.id" :class="['task-card', `task-${card.route}`, card.idea && badge(card.idea.score)]" data-testid="task-card">
           <div class="task-card-top"><span class="task-mark"><Hexagon :size="33" :stroke-width="1"/><Sparkles :size="14"/></span><span>{{ projectName(card) }}</span><small>{{ card.status === 'ready' ? destinations[card.route] : card.status === 'handed-off' && card.target?.progress ? progressLabels[card.target.progress] : labels[card.status] }}</small></div>
+          <div v-if="card.idea" class="idea-label">AI 建议 · {{ card.idea.kind }} · {{ badge(card.idea.score) }} {{ card.idea.score }}/100</div>
+          <div v-else-if="card.source" class="idea-label">继续 · 来自会话</div>
           <h2>{{ card.title }}</h2>
+          <p v-if="card.idea?.parent" class="idea-label">由「{{ card.idea.parent }}」解锁</p>
+          <details v-if="card.idea" class="task-source">
+            <summary>规划依据与偏好</summary>
+            <blockquote>{{ card.idea.basis }}</blockquote>
+            <button class="text-action" @click="action('inbox-mute',{ id:card.id, muted:!projectMap.get(card.projectId || '')?.muted?.includes(card.idea.kind) })">{{ projectMap.get(card.projectId || '')?.muted?.includes(card.idea.kind) ? '恢复此方向' : '不再推荐此项目的' + card.idea.kind + '方向' }}</button>
+          </details>
+          <details v-if="card.result" class="sync-debug"><summary>查看执行成果</summary><pre>{{ card.result }}</pre></details>
+          <p v-if="state.executing?.includes(card.id)" class="task-reason">{{ state.executionStage }}</p>
+          <p v-if="card.failure" class="task-reason">{{ card.failure }}</p>
           <p v-if="card.reason" class="task-reason">{{ card.reason }}</p>
           <details v-if="card.source" class="task-source">
             <summary>{{ card.source.threadName }}</summary>
@@ -221,13 +278,15 @@ async function runGitAction(name: string, payload: unknown = gitCardId.value) {
               <button class="text-action" :disabled="!!busy" @click="perform('inbox-disposition', { id: card.id, status: 'dismissed' })">跳过</button>
             </template>
             <template v-else>
-              <button v-if="card.status === 'handed-off'" class="secondary-button" @click="card.target?.executionTurn && card.target.progress !== 'failed' ? action('inbox-target', card.id) : edit(card)">{{ card.target?.threadId ? '打开 Codex 会话' : '打开 Codex 草稿' }} <ArrowUpRight :size="14"/></button>
-              <button v-if="!demo && card.target && !card.target.workspace?.removed && !card.target.threadId" class="text-action" :disabled="!!busy" @click="link(card)"><Link2 :size="14"/> 关联会话</button>
-              <button v-if="card.status === 'handed-off'" class="text-action" :disabled="!!busy" @click="perform('inbox-disposition', { id: card.id, status: 'resolved' })">标记完成</button>
-              <button v-else-if="!card.git && !card.target?.workspace?.removed" class="text-action" :disabled="!!busy" @click="perform('inbox-disposition', { id: card.id, status: 'ready' })">放回待办</button>
+              <button v-if="state.executing?.includes(card.id)" class="secondary-button" @click="perform('inbox-cancel-task',card.id)">停止执行</button>
+              <button v-else-if="card.status === 'handed-off' && card.target?.progress === 'failed'" class="run-button" @click="edit(card)">检查并重试</button>
+              <button v-if="card.status === 'handed-off' && (!card.automatic || card.target?.threadId)" class="secondary-button" @click="card.automatic || (card.target?.executionTurn && card.target.progress !== 'failed') ? action('inbox-target', card.id) : edit(card)">{{ card.target?.threadId ? '打开 Codex 会话' : '打开 Codex 草稿' }} <ArrowUpRight :size="14"/></button>
+              <button v-if="!demo && !card.automatic && card.target && !card.target.workspace?.removed && !card.target.threadId" class="text-action" :disabled="!!busy" @click="link(card)"><Link2 :size="14"/> 关联会话</button>
+              <button v-if="card.status === 'handed-off' && !state.executing?.includes(card.id)" class="text-action" :disabled="!!busy" @click="perform('inbox-disposition', { id: card.id, status: 'resolved' })">{{ card.target?.progress === 'review' ? '验收完成' : '标记完成' }}</button>
+              <button v-else-if="!state.executing?.includes(card.id) && !card.git && !card.target?.workspace?.removed" class="text-action" :disabled="!!busy" @click="perform('inbox-disposition', { id: card.id, status: 'ready' })">放回待办</button>
               <button v-if="!demo && card.target && !card.target.workspace?.removed" class="text-action" @click="action('inbox-folder', card.id)">打开目录</button>
               <button v-if="!demo && card.status === 'resolved' && card.target?.workspace?.base && !card.target.workspace.removed" class="text-action" :disabled="!!busy" @click="perform('inbox-cleanup', card.id)">清理工作区</button>
-              <button v-if="!demo && card.target?.threadId && !card.target.workspace?.removed" class="text-action" :disabled="!!busy" @click="openGit(card)">{{ card.git?.undo?.history === 'pending' ? '撤销记录待同步' : 'Git 改动' }}</button>
+              <button v-if="!demo && !state.executing?.includes(card.id) && card.target?.threadId && !card.target.workspace?.removed" class="text-action" :disabled="!!busy" @click="openGit(card)">{{ card.git?.undo?.history === 'pending' ? '撤销记录待同步' : 'Git 改动' }}</button>
             </template>
           </div>
         </article>
@@ -236,9 +295,10 @@ async function runGitAction(name: string, payload: unknown = gitCardId.value) {
         <div class="task-mark"><Hexagon :size="70" :stroke-width=".65"/><Sparkles :size="27"/></div>
         <h2>{{ active === 'history' ? '还没有卡牌记录' : '当前没有待决定的事' }}</h2>
         <p v-if="!demo && !state.projects.length && active !== 'history'">添加一个 Codex 项目，海克斯会从更新的会话里找出有依据的待办。</p>
-        <p v-else-if="!demo && active !== 'history'">{{ state.status === 'syncing' ? '正在检查最近更新的会话。' : '有新的会话进展时，可以同步查看。' }}</p>
+        <p v-else-if="!demo && active !== 'history'">{{ state.status === 'syncing' ? '正在检查最近更新的会话。' : '同步后可根据已有会话规划下一步。没有合适的建议时，请查看运行记录。' }}</p>
         <button v-if="!demo && !state.projects.length && active !== 'history'" class="run-button" @click="showProjects = true"><FolderPlus :size="16"/> 添加 Codex 项目</button>
       </div>
+      </template>
     </main>
 
     <div v-if="showProjects" class="modal-backdrop" @click.self="showProjects = false">
@@ -256,12 +316,15 @@ async function runGitAction(name: string, payload: unknown = gitCardId.value) {
     <div v-if="editor" class="modal-backdrop" @click.self="editor = null">
       <section class="modal inbox-modal" role="dialog" aria-label="交给 Codex">
         <div class="modal-heading"><h2>{{ editor.title }}</h2><button class="icon-button" aria-label="关闭" @click="editor = null"><X :size="18"/></button></div>
-        <p>{{ demo ? '演示交接会把卡牌移到记录。' : (editor.target?.threadId || (!requiresDestination && editor.route === 'continue')) ? '将打开原会话并复制指令。在 Codex 里粘贴后发送。' : '将打开 Codex 草稿，并复制指令。Git 项目的新任务默认使用独立工作区。' }}</p>
+        <p>{{ demo ? '演示交接会把卡牌移到记录。' : '确认后将直接发送给 Codex，使用账号额度。默认只读，Git 项目新任务默认使用独立工作区。原会话会保留其上下文。' }}</p>
+        <label v-if="!demo" class="git-direct"><input v-model="write" type="checkbox"> 允许本次任务在工作区内写入文件</label>
         <div v-if="editor.choices?.length" class="project-tools">
           <button v-for="choice in editor.choices" :key="choice.label" class="secondary-button" @click="draft = choice.prompt">{{ choice.label }}</button>
         </div>
         <label for="handoff-draft">任务指令</label>
-        <textarea id="handoff-draft" v-model="draft" maxlength="400" rows="4"/>
+        <small v-if="!demo && !editor.target?.threadId && (editor.route !== 'continue' || destination)">新会话只收到下方指令。请写清目标与验收条件，避免使用“刚才两轮”等指代。</small>
+        <textarea id="handoff-draft" v-model="draft" rows="4"/>
+        <small v-if="draft.length > 16000">指令超出 16000 字符，请拆分后再提交。</small>
         <template v-if="requiresDestination">
           <label for="card-destination">工作位置</label>
           <select id="card-destination" v-model="destination"><option disabled value="">请选择</option><option v-for="project in state.projects" :key="project.id" :value="project.id">{{ project.name }} · {{ project.root }}</option><option value="standalone">为这个任务创建独立目录</option></select>
@@ -270,7 +333,7 @@ async function runGitAction(name: string, payload: unknown = gitCardId.value) {
         <label v-if="!demo && !editor.target && (editor.route === 'project' && !requiresDestination || requiresDestination && destination && destination !== 'standalone')" class="git-direct">
           <input v-model="direct" type="checkbox"> 直接在项目目录工作
         </label>
-        <div class="modal-actions"><button class="secondary-button" @click="editor = null">返回</button><button data-testid="task-handoff" class="run-button" :disabled="!!busy || !draft.trim() || (requiresDestination && !destination)" @click="handoff">{{ demo ? '模拟交接' : '打开 Codex' }} <ArrowUpRight :size="15"/></button></div>
+        <div class="modal-actions"><button class="secondary-button" @click="editor = null">返回</button><button v-if="!demo && !editor.automatic" class="text-action" :disabled="!!busy" @click="handoff(false)">仅打开草稿</button><button data-testid="task-handoff" class="run-button" :disabled="!!busy || !draft.trim() || draft.length > 16000 || (requiresDestination && !destination)" @click="handoff()">{{ demo ? '模拟交接' : write ? '写入并执行' : '只读执行' }} <ArrowUpRight :size="15"/></button></div>
       </section>
     </div>
     <div v-if="gitCard" class="modal-backdrop" @click.self="!busy && (gitCardId = '')">
@@ -317,8 +380,9 @@ async function runGitAction(name: string, payload: unknown = gitCardId.value) {
         <div class="modal-heading"><h2>新建任务</h2><button class="icon-button" aria-label="关闭" @click="showIndependent = false"><X :size="18"/></button></div>
         <label for="task-project">工作位置</label>
         <select id="task-project" v-model="taskProject"><option value="">独立任务</option><option v-for="project in state.projects" :key="project.id" :value="project.id">{{ project.name }}</option></select>
-        <label for="independent-prompt">你想做什么？</label><textarea id="independent-prompt" v-model="independent" maxlength="400" rows="4"/>
-        <div class="modal-actions"><button class="run-button" :disabled="!!busy || !independent.trim()" @click="addIndependent">加入待办 <Plus :size="15"/></button></div>
+        <label for="independent-prompt">你想做什么？</label><textarea id="independent-prompt" v-model="independent" rows="4"/>
+        <small v-if="independent.length > 16000">指令超出 16000 字符，请拆分后再提交。</small>
+        <div class="modal-actions"><button class="run-button" :disabled="!!busy || !independent.trim() || independent.length > 16000" @click="addIndependent">加入待办 <Plus :size="15"/></button></div>
       </section>
     </div>
     <div v-if="notebook" class="modal-backdrop" @click.self="notebook = null">
@@ -357,6 +421,12 @@ async function runGitAction(name: string, payload: unknown = gitCardId.value) {
 .project-tools { margin-bottom: 18px; }
 .project-location, .card-directory { margin: 9px 0 0; color: #aeb5b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
 .sync-summary { display: flex; justify-content: space-between; gap: 12px; padding: 11px 14px; color: #9ec4c7; border: 1px solid #27383b; border-radius: 8px; margin-bottom: 17px; background: #122024; font-size: 13px; }
+.plan-tools { margin-bottom:16px; color:#98a9b6 }
+.run-entry { padding:12px 0; border-bottom:1px solid #33414c; line-height:1.7; overflow-wrap:anywhere }
+.idea-label { color:var(--flare); font-size:12px; margin-top:10px }
+.task-card.银色 { --edge:#90a8be; --flare:#b7cfe8 }
+.task-card.金色 { --edge:#e7ae42; --flare:#ffda83 }
+.task-card.棱彩 { --edge:#af7cec; --flare:#e2baff }
 .sync-debug { color:#d6bda6; margin-bottom:16px; font-size:13px }
 .sync-debug summary { cursor:pointer }
 .sync-debug pre { user-select:text; padding:12px; max-height:240px; overflow:auto; background:#101417; line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere }

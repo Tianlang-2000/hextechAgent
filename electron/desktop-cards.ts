@@ -2,7 +2,7 @@ import { BrowserWindow, screen, type Rectangle } from 'electron'
 import type { DesktopState, InboxState, TaskCard } from '../src/shared'
 
 export type DesktopSurface = 'summon' | 'deck' | 'reward'
-export const DESKTOP_CARD_LIMIT = 4
+export const DESKTOP_CARD_LIMIT = 3
 const REWARD_MS = 1300
 
 function centered(area: Rectangle, width: number, height: number, bottom: number): Rectangle {
@@ -50,7 +50,8 @@ export class DesktopCards {
     const names = new Map(projects.map(({ id, name }) => [id, name]))
     return {
       projects, expanded: this.expanded, selecting: this.selecting, reward: this.reward,
-      cards: this.cards.map(({ id, title, reason, route, projectId }) => ({
+      cards: this.cards.map(({ id, title, reason, route, projectId, idea }) => ({
+        badge: idea ? idea.kind + (idea.score >= 90 ? ' · 棱彩' : idea.score >= 75 ? ' · 金色' : ' · 银色') : undefined,
         id, title, reason,
         route: (route === 'continue' || route === 'project') && (!projectId || !names.has(projectId)) ? 'choose' : route,
         project: projectId ? names.get(projectId) ?? '原项目' : '独立任务',

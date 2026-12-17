@@ -72,7 +72,7 @@ onUnmounted(() => unsubscribe?.())
         </div>
       </template>
       <button v-else class="desktop-pick" data-testid="desktop-card" :disabled="pending || state.selecting" @click="select(card)">
-        <span class="card-context">{{ card.project }}</span>
+        <span class="card-context">{{ card.project }} {{ card.badge }}</span>
         <span class="seal"><Hexagon :size="54" :stroke-width=".8"/><Sparkles :size="22" :stroke-width="1.3"/></span>
         <h2 :title="card.title">{{ card.title }}</h2>
         <p v-if="card.reason" :title="card.reason">{{ card.reason }}</p>

@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { access, readdir, stat } from 'node:fs/promises'
 import path from 'node:path'
+import pkg from '../package.json'
 import os from 'node:os'
 import { parseModels, turnGeneration, validateGeneration, type GenerationOptions } from './models'
 import type { ModelOption } from '../src/shared'
@@ -50,7 +51,7 @@ export class CodexClient {
   private pending = new Map<number, Pending>()
   private nextId = 1
   private modelCache: ModelOption[] | null = null
-  private active: { thread: string; resolve: (value: string) => void; reject: (error: Error) => void; text: string; timer: ReturnType<typeof setTimeout> } | null = null
+  private active: { thread: string; turnId?: string; pending?: any[]; resolve: (value: string) => void; reject: (error: Error) => void; text: string; timer: ReturnType<typeof setTimeout> } | null = null
   onQuota: (value: any) => void = () => {}
   onProgress: (value: string) => void = () => {}
   onRequest: (event: string) => void = () => {}
@@ -73,7 +74,7 @@ export class CodexClient {
       this.child = null
       this.fail(new Error(`Codex 连接已退出。${diagnostic.slice(-600)}`))
     })
-    await this.request('initialize', { clientInfo: { name: 'hextech_agent', title: 'Hextech Agent', version: '0.4.0' } })
+    await this.request('initialize', { clientInfo: { name: 'hextech_agent', title: 'Hextech Agent', version: pkg.version } })
     this.send({ method: 'initialized', params: {} })
     const account = await this.request('account/read', {})
     if (!options.allowSignedOut && (!account.account || !['chatgpt', 'chatgptAuthTokens'].includes(account.account.type))) {
@@ -132,6 +133,12 @@ export class CodexClient {
     if (message.method === 'account/login/completed') this.onLogin(p)
     if (message.method === 'account/rateLimits/updated') this.onQuota(p)
     if (!this.active || p.threadId !== this.active.thread) return
+    if (this.active.pending) {
+      if (message.method === 'turn/completed' || (message.method === 'item/completed' && p.item?.type === 'agentMessage')) this.active.pending.push(message)
+      return
+    }
+    const turnId = p.turnId ?? p.turn?.id
+    if (turnId && this.active.turnId && turnId !== this.active.turnId) return
     if (message.method === 'item/agentMessage/delta') this.onProgress('Codex 正在整理结果…')
     if (message.method === 'item/started' && p.item?.type === 'commandExecution') this.onProgress('Codex 正在检查文件与证据…')
     if (message.method === 'item/completed' && p.item?.type === 'agentMessage') this.active.text = p.item.text
@@ -157,13 +164,18 @@ export class CodexClient {
     }
     throw new Error('模型目录页数超出限制，请重新连接')
   }
-  async run(cwd: string, prompt: string, options: GenerationOptions & { write?: boolean; schema?: unknown; signal: AbortSignal; ephemeral?: boolean; config?: Record<string, unknown> }) {
+  async run(cwd: string, prompt: string, options: GenerationOptions & {
+    resume?: string
+    beforeTurn?: (thread: string) => Promise<void>
+    onTurn?: (id: string) => Promise<void>
+    write?: boolean; schema?: unknown; signal: AbortSignal; ephemeral?: boolean; config?: Record<string, unknown> }) {
     if (options.signal.aborted) throw new Error('任务已取消')
     const needsCatalog = !!(options.model || options.reasoningEffort || (options.serviceTier && options.serviceTier!=='default'))
     const models = needsCatalog ? await this.listModels() : []
     if (options.signal.aborted) throw new Error('任务已取消')
     if (options.model) validateGeneration(options,models)
-    const result = await this.request('thread/start', {
+    const result = await this.request(options.resume ? 'thread/resume' : 'thread/start', {
+      ...(options.resume ? { threadId: options.resume, excludeTurns: true } : {}),
       cwd, approvalPolicy: 'never', sandbox: options.write ? 'workspace-write' : 'read-only',
       ...(options.ephemeral ? { ephemeral: true } : {}),
       ...(options.config ? { config: options.config } : {}),
@@ -172,16 +184,20 @@ export class CodexClient {
     if (options.signal.aborted) throw new Error('任务已取消')
     validateGeneration(options,models,result.model)
     const thread = result.thread.id
+    if (options.resume && (thread !== options.resume || result.thread.status?.type === 'active')) throw new Error('执行会话已变化或仍在运行')
+    await options.beforeTurn?.(thread)
+    if (options.signal.aborted) throw new Error('任务已取消')
     return new Promise<string>((resolve, reject) => {
       const cleanup = () => options.signal.removeEventListener('abort', abort)
       const abort = () => { this.close(); cleanup(); reject(new Error('任务已取消')) }
       options.signal.addEventListener('abort', abort, { once: true })
       this.active = {
-        thread, text: '',
+        thread, text: '', pending: [],
         resolve: value => { cleanup(); resolve(value) },
         reject: error => { cleanup(); reject(error) },
-        timer: setTimeout(() => { this.close(); cleanup(); reject(new Error('Codex 分析超过 5 分钟，已停止，请重试')) }, 300000),
+        timer: setTimeout(() => { cleanup(); reject(new Error('Codex 等待超时，请核对会话后再重试')); this.close() }, options.beforeTurn ? 1800000 : 300000),
       }
+      const current = this.active
       this.request('turn/start', {
         threadId: thread, input: [{ type: 'text', text: prompt }],
         ...turnGeneration(options),
@@ -189,9 +205,20 @@ export class CodexClient {
           ? { type: 'workspaceWrite', writableRoots: [cwd], networkAccess: false }
           : { type: 'readOnly', networkAccess: false },
         ...(options.schema ? { outputSchema: options.schema } : {}),
+      }).then(async response => {
+        if (this.active !== current) return
+        current.turnId = response?.turn?.id
+        if (options.onTurn) {
+          if (!current.turnId) throw new Error('未收到执行回合编号，请核对会话')
+          await options.onTurn(current.turnId)
+        }
+        if (this.active !== current) return
+        const pending = current.pending
+        current.pending = undefined
+        for (const event of pending ?? []) this.receive(event)
       }).catch(error => {
         const active = this.active
-        if (active && active.thread === thread) { clearTimeout(active.timer); this.active = null }
+        if (active === current) { clearTimeout(active.timer); this.active = null }
         cleanup(); reject(error)
       })
     })

@@ -52,9 +52,10 @@ function transport() {
   client.request=async(method,params:any={})=>{
     calls.push({method,params})
     if(method==='model/list')return {data:rows,nextCursor:null}
-    if(method==='thread/start')return {thread:{id:'test-thread'},model:params.model||'model-b'}
+    if(method==='thread/start'||method==='thread/resume')return {thread:{id:'test-thread'},model:params.model||'model-b'}
     if(method==='turn/start') {
       queueMicrotask(()=>{
+        ;(client as any).receive({method:'turn/completed',params:{threadId:'test-thread',turn:{id:'stale',status:'failed'}}})
         ;(client as any).receive({method:'item/completed',params:{threadId:'test-thread',item:{type:'agentMessage',text:'verified'}}})
         ;(client as any).receive({method:'turn/completed',params:{threadId:'test-thread',turn:{status:'completed'}}})
       })
@@ -105,4 +106,17 @@ test('both discovery and selected-plan processing use the saved generation prefe
     assert.equal(engine.state.status,'followup');assert.equal(options.length,2)
     for(const option of options){assert.equal(option.model,'model-a');assert.equal(option.reasoningEffort,'high');assert.equal(option.serviceTier,'default')}
   } finally {await engine.stop();assert.ok(inside(process.cwd(),base)&&base!==process.cwd());await rm(base,{recursive:true,force:true})}
+})
+
+test('resume binds completion to the acknowledged turn and keeps sandbox restrictions', async () => {
+  const {client,calls} = transport()
+  const ids: string[] = []
+  const result = await client.run(process.cwd(),'fixture',{resume:'test-thread', signal:new AbortController().signal,
+    beforeTurn: async id => { ids.push(id) }, onTurn: async id => { ids.push(id) }})
+  assert.equal(result,'verified')
+  assert.deepEqual(ids,['test-thread','test-turn'])
+  assert.equal(calls[0].method,'thread/resume')
+  assert.equal(calls[0].params.approvalPolicy,'never')
+  assert.deepEqual(calls[1].params.sandboxPolicy,{ type:'readOnly', networkAccess:false })
+  client.close()
 })

@@ -3,11 +3,16 @@ import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/
 import path from 'node:path'
 import type { CardCommit, CardWorkspace, GitCardAction, GitPreview, InboxProject, InboxState, Settings, TaskCard } from '../src/shared'
 import { CodexClient } from './codex'
-import { codexLink, directoryKey, executionProgress, firstUserMessage, listLocalThreads, parseReview, readExcerpts, reviewPrompt, reviewSchema, type LocalThread } from './inbox-codex'
+import { validId, codexLink, directoryKey, executionProgress, firstUserMessage, listLocalThreads, parseReview, readExcerpts, reviewPrompt, reviewSchema, type LocalThread } from './inbox-codex'
 import { commitCandidates, executePreview, gitAncestor, gitHead, GitPreviewChanged, gitWorkspace, previewGit, projectWorkspaces, recoverGit, removeTaskWorktree, taskWorktree, verifyCardCommit } from './inbox-git'
 import { checkThreadIdle, writeUndoHistory } from './inbox-history'
 
+import { planningPrompt, planningSchema, rankIdeas } from './planning'
+
 interface InboxFile {
+  memoryVersion?: number
+  pausedPlanning?: boolean
+  events?: string[]
   version: 1
   projects: InboxProject[]
   cards: TaskCard[]
@@ -17,7 +22,7 @@ interface InboxFile {
 }
 export const DESKTOP_COOLDOWN_MS = 10 * 60_000
 
-const emptyFile = (): InboxFile => ({ version: 1, projects: [], cards: [], reviewed: {}, usage: { day: '', calls: 0 } })
+const emptyFile = (): InboxFile => ({ memoryVersion: 1, version: 1, projects: [], cards: [], reviewed: {}, usage: { day: '', calls: 0 } })
 const day = () => new Date().toLocaleDateString('en-CA')
 const openCard = (card: TaskCard) => card.status === 'ready' || card.status === 'later'
 
@@ -38,6 +43,7 @@ export class TaskInbox {
   private active?: { controller: AbortController; client: CodexClient }
   private current?: Promise<void>
   private launching = new Set<string>()
+  private executions = new Map<string, { client: CodexClient; controller: AbortController; done: Promise<void> }>()
   private repositoriesBusy = new Set<string>()
   private gitOperations = new Set<Promise<unknown>>()
   private gitPreviews = new Map<string, GitPreview>()
@@ -62,6 +68,16 @@ export class TaskInbox {
       const parsed = JSON.parse(await readFile(this.filename, 'utf8'))
       if (parsed?.version !== 1 || !Array.isArray(parsed.projects) || !Array.isArray(parsed.cards) ||
         !parsed.reviewed || !parsed.usage || !Number.isFinite(parsed.usage.calls)) throw new Error('格式无效')
+      if (!parsed.memoryVersion) {
+        parsed.reviewed = {}
+        parsed.memoryVersion = 1
+      }
+      for (const card of parsed.cards) {
+        if (card.automatic && card.target?.progress === 'running') {
+          card.target.progress = 'failed'
+          card.failure = '上次退出时任务未确认结束，请核对会话再重试。'
+        }
+      }
       this.data = parsed
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
@@ -74,14 +90,14 @@ export class TaskInbox {
   }
 
   get busyForUpdate() {
-    return Boolean(this.active || this.gitOperations.size || this.launching.size)
+    return Boolean(this.executions.size || this.active || this.gitOperations.size || this.launching.size)
   }
 
   get state(): InboxState {
     const demo = this.settings().mode === 'demo'
-    const { projects, cards, usage, desktopCooldownUntil } = demo ? this.demo : this.data
+    const { projects, cards, usage, desktopCooldownUntil, events, pausedPlanning } = demo ? this.demo : this.data
     return structuredClone({
-      ...this.details, projects: projects.filter(project => !project.inactive), cards: cards.map(card => {
+      ...this.details, events, pausedPlanning, executing: [...this.executions.keys()], projects: projects.filter(project => !project.inactive), cards: cards.map(card => {
         const { draft: _draft, ...target } = card.target ?? {}
         return {
           ...card, target: card.target ? target as TaskCard['target'] : undefined,
@@ -219,7 +235,8 @@ export class TaskInbox {
   }
 
   async addTask(prompt: string, projectId?: string) {
-    const text = prompt.trim().slice(0, 400)
+    const text = prompt.trim()
+    if (text.length > 16000) throw new Error('任务超过 16000 字符，请拆分')
     if (!text) throw new Error('请输入要做的事')
     await this.commit(this.settings().mode === 'demo', data => {
       if (projectId && !data.projects.some(project => project.id === projectId && !project.inactive)) throw new Error('项目已移出同步')
@@ -229,13 +246,18 @@ export class TaskInbox {
 
   async disposition(id: string, status: 'ready' | 'later' | 'dismissed' | 'resolved') {
     await this.commit(this.settings().mode === 'demo', data => {
-      if (this.launching.has(id)) throw new Error('卡牌正在交接')
+      if (this.launching.has(id) || this.executions.has(id)) throw new Error('卡牌正在交接或执行')
       const card = this.requireCard(data, id)
       if (status === 'ready' && (card.git || card.target?.workspace?.removed)) throw new Error('这张卡保留 Git 记录，请新建任务继续工作')
+      if (status === 'resolved' && card.projectId) {
+        const project = data.projects.find(p => p.id === card.projectId)
+        if (project) project.plannedAt = undefined
+        this.record(data, '验收完成 · ' + card.title)
+      }
       card.status = status
       card.snoozedUntil = status === 'later' ? Date.now() + 60 * 60 * 1000 : undefined
       card.updatedAt = Date.now()
-      if (status === 'ready') card.target = undefined
+      if (status === 'ready') { card.target = undefined; card.automatic = undefined; card.failure = card.result = undefined }
     })
   }
 
@@ -253,14 +275,17 @@ export class TaskInbox {
     await this.openCodex(codexLink({ cwd: target.cwd, threadId: target.threadId }, ''))
   }
 
-  async handoff(id: string, prompt: string, projectId?: string, standalone = false, fromDesktop = false, direct = false) {
-    if (this.launching.has(id)) throw new Error('卡牌正在交接')
+  async handoff(id: string, prompt: string, projectId?: string, standalone = false, fromDesktop = false, direct = false, execute = false, write = false) {
+    if (this.launching.has(id) || this.executions.has(id)) throw new Error('卡牌正在交接或执行')
     const demo = this.settings().mode === 'demo'
     const data = demo ? this.demo : this.data
     const card = this.requireCard(data, id)
     if (card.status === 'dismissed' || card.status === 'resolved') throw new Error('请先将卡牌放回待办')
-    const draft = prompt.trim().slice(0, 400)
+    const draft = prompt.trim()
+    if (draft.length > 16000) throw new Error('任务超过 16000 字符，请拆分')
     if (!draft) throw new Error('请输入要交给 Codex 的事项')
+    if (execute && !demo && (this.executions.size || this.launching.size)) throw new Error('请等待当前任务结束')
+    if (execute && card.target?.progress === 'review') throw new Error('执行已结束，请先验收')
     this.launching.add(id)
     try {
       let target = card.target
@@ -286,7 +311,7 @@ export class TaskInbox {
         }
       }
       if (!demo) {
-        if (target.threadId) {
+        if (!execute && target.threadId) {
           const client = this.createClient()
           try {
             await client.connect(this.settings().executable, { allowSignedOut: true })
@@ -300,6 +325,10 @@ export class TaskInbox {
         }
         await existingDirectory(target.cwd)
         target = { ...target, openedAt: target.openedAt ?? Date.now() }
+        if (execute) {
+          await this.beginExecution(id, target, draft, write, fromDesktop)
+          return
+        }
         await this.openCodex(codexLink(target, draft), draft)
       }
       await this.commit(demo, current => {
@@ -314,6 +343,112 @@ export class TaskInbox {
     } finally {
       this.launching.delete(id)
     }
+  }
+
+  async cancelExecution(id: string) {
+    const task = this.executions.get(id)
+    if (!task) return
+    const target = this.data.cards.find(c => c.id === id)?.target
+    if (target?.threadId && target.executionTurn) {
+      await task.client.request('turn/interrupt', { threadId: target.threadId, turnId: target.executionTurn }).catch(() => {})
+    }
+    task.controller.abort()
+    task.client.close()
+    await task.done
+  }
+
+  async shutdown() {
+    await Promise.all([...this.executions.keys()].map(id => this.cancelExecution(id)))
+    await this.stop()
+  }
+
+  private async beginExecution(id: string, target: NonNullable<TaskCard['target']>, draft: string, write: boolean, desktop: boolean) {
+    const settings = this.settings()
+    if (this.limitReached(settings) || this.quotaBlocked) throw new Error('调用次数或账号额度已用完')
+    const client = this.createClient()
+    const controller = new AbortController()
+    const trace: string[] = []
+    client.onRequest = event => { trace.push(event); if (trace.length > 30) trace.shift() }
+    client.onProgress = stage => {
+      if (this.details.executionStage !== stage) {
+        this.details.executionStage = stage
+        this.publish()
+      }
+    }
+    const job = { client, controller, done: Promise.resolve() }
+    this.executions.set(id, job)
+    const run = async () => {
+      try {
+        client.onProgress('正在连接 Codex…')
+        await client.connect(settings.executable, { cwd: target.cwd })
+        controller.signal.throwIfAborted()
+        if (target.threadId) {
+          const cwd = await existingDirectory(await checkThreadIdle(client, target.threadId))
+          if (!await this.matchesTarget(target, cwd)) throw new Error('执行会话不在预期项目内')
+          target = { ...target, cwd }
+        }
+        const configuration = await client.request('config/read', { includeLayers: false, cwd: target.cwd })
+        const result = await client.run(target.cwd, draft, {
+          model: settings.model, reasoningEffort: settings.reasoningEffort, serviceTier: settings.serviceTier,
+          signal: controller.signal, write, resume: target.threadId,
+          config: {
+            features: { apps: false, plugins: false, hooks: false }, web_search: 'disabled',
+            mcp_servers: Object.fromEntries(Object.keys(configuration?.config?.mcp_servers ?? {}).map(key => [key, { enabled: false }])),
+          },
+          beforeTurn: async threadId => {
+            if (!validId(threadId)) throw new Error('无效执行会话')
+            controller.signal.throwIfAborted()
+            await this.reserveCall(settings)
+            await this.commit(false, data => {
+              const card = this.requireCard(data, id)
+              card.target!.threadId = threadId
+              this.record(data, '发送任务 · ' + card.title + (write ? ' · 工作区写入' : ' · 只读'))
+            })
+          },
+          onTurn: async turn => {
+            client.onProgress('Codex 已接收，正在执行…')
+            await this.commit(false, data => { this.requireCard(data, id).target!.executionTurn = turn })
+          },
+        })
+        controller.signal.throwIfAborted()
+        await this.commit(false, data => {
+          const card = this.requireCard(data, id)
+          card.result = result.length > 12000 ? result.slice(0, 6000) + '\n[…已截取，请打开原会话查看全文…]\n' + result.slice(-6000) : result
+          card.target!.progress = 'review'
+          card.updatedAt = Date.now()
+          this.record(data, '执行回合结束，等待验收 · ' + card.title)
+        })
+      } catch (error) {
+        await this.commit(false, data => {
+          const card = this.requireCard(data, id)
+          card.failure = controller.signal.aborted ? '已请求停止，请核对会话中的执行结果' : (error as Error).message
+          card.target!.progress = 'failed'
+          card.updatedAt = Date.now()
+          const stack = controller.signal.aborted ? '' : (error as Error).stack
+          if (stack) console.error('[Hextech execution]', stack)
+          this.record(data, ['任务中断 · ' + card.title + ' · ' + card.failure, ...trace, stack].join('\n'))
+        })
+      }
+    }
+    try {
+      await this.commit(false, data => {
+        const card = this.requireCard(data, id)
+        card.automatic = true
+        card.prompt = draft
+        card.result = card.failure = undefined
+        card.status = 'handed-off'
+        card.updatedAt = Date.now()
+        card.target = { ...target, draft, openedAt: Date.now(), executionTurn: undefined, progress: 'running' }
+        if (desktop) data.desktopCooldownUntil = card.updatedAt + DESKTOP_COOLDOWN_MS
+        this.record(data, '开始连接 · ' + card.title)
+      })
+    } catch (error) { this.executions.delete(id); throw error }
+    job.done = run().catch(error => console.error('任务记录保存失败', error)).finally(() => {
+      client.close()
+      this.executions.delete(id)
+      this.details.executionStage = undefined
+      this.publish()
+    })
   }
 
   private async matchesTarget(target: NonNullable<TaskCard['target']>, cwd: string) {
@@ -424,7 +559,7 @@ export class TaskInbox {
   private async withGitOperation<T>(id: string, run: (context: Awaited<ReturnType<TaskInbox['gitContext']>>) => Promise<T>, cleanup = false) {
     const context = await this.gitContext(id, cleanup)
     const key = directoryKey(context.scope.repository)
-    if (this.repositoriesBusy.has(key) || this.launching.has(id)) throw new Error('此仓库正在处理另一项海克斯操作')
+    if (this.repositoriesBusy.has(key) || this.launching.has(id) || this.executions.has(id)) throw new Error('此仓库正在处理另一项海克斯操作')
     this.repositoriesBusy.add(key)
     this.launching.add(id)
     const operation = run(context)
@@ -582,14 +717,47 @@ export class TaskInbox {
     await this.writes
   }
 
-  sync() {
+  async planningPreference(paused: boolean) {
+    if (this.settings().mode === 'demo') return
+    await this.commit(false, data => { data.pausedPlanning = paused })
+  }
+
+  async muteIdea(id: string, muted: boolean) {
+    await this.commit(false, data => {
+      const card = this.requireCard(data, id)
+      const project = data.projects.find(p => p.id === card.projectId)
+      if (!project || !card.idea) throw new Error('找不到建议方向')
+      const kinds = new Set(project.muted)
+      if (muted) kinds.add(card.idea.kind)
+      else kinds.delete(card.idea.kind)
+      project.muted = [...kinds]
+      if (muted) for (const other of data.cards) {
+        if (other.projectId === project.id && other.idea?.kind === card.idea.kind && openCard(other)) other.status = 'dismissed'
+      }
+    })
+  }
+
+  private record(data: InboxFile, text: string) {
+    data.events = [new Date().toLocaleString('zh-CN') + '  ' + text, ...(data.events ?? [])].slice(0, 120)
+  }
+
+  private async reserveCall(settings: Settings) {
+    await this.commit(false, data => {
+      const today = day()
+      const calls = data.usage.day === today ? data.usage.calls : 0
+      if (settings.dailyLimit && calls >= settings.dailyLimit) throw new Error('已达到每日调用上限')
+      data.usage = { day: today, calls: calls + 1 }
+    })
+  }
+
+  sync(refresh?: string) {
     if (this.settings().mode === 'demo') return this.showDemo()
     if (this.fileError) return Promise.reject(this.fileError)
     if (this.current) return this.current
     clearTimeout(this.timer)
     const attempt = { controller: new AbortController(), client: this.createClient() }
     this.active = attempt
-    this.current = this.scan(attempt).finally(() => {
+    this.current = this.scan(attempt, refresh).finally(() => {
       this.active = undefined
       this.current = undefined
       const interval = this.settings().rescanMinutes ?? 5
@@ -598,7 +766,7 @@ export class TaskInbox {
     return this.current
   }
 
-  private async scan({ controller, client }: NonNullable<TaskInbox['active']>) {
+  private async scan({ controller, client }: NonNullable<TaskInbox['active']>, refresh?: string) {
     const check = () => controller.signal.throwIfAborted()
     const settings = this.settings()
     this.details.status = 'syncing'
@@ -633,7 +801,15 @@ export class TaskInbox {
       await mkdir(analysisRoot, { recursive: true })
       check()
       step('连接 Codex')
-      const account = await client.connect(settings.executable, { allowSignedOut: true, cwd: analysisRoot })
+      const connect = () => client.connect(settings.executable, { allowSignedOut: true, cwd: analysisRoot })
+      const account = await connect().catch(async error => {
+        check()
+        if (!/workspace routing discovery timed out/i.test(error.message)) throw error
+        step('工作区路由超时，仅重试连接一次')
+        await new Promise(resolve => setTimeout(resolve, 500))
+        check()
+        return connect()
+      })
       check()
       const threads = await listLocalThreads(client, roots, 4)
       check()
@@ -661,7 +837,7 @@ export class TaskInbox {
       // Give each project its newest changed chat before processing additional chats.
       const models = settings.model ? [] : await client.listModels()
       const model = settings.model || models.find(item => item.isDefault)?.model || models[0]?.model
-      const cutoff = Math.floor(Date.now() / 1000) - 21 * 86400
+
       // Explicit registration wins. Shared worktrees otherwise belong to the first registered project.
       const owners = new Map(projects.map((project, index) => [directoryKey(project.root), index]))
       locations.forEach((paths, index) => {
@@ -670,44 +846,48 @@ export class TaskInbox {
       const groups = projects.map(() => [] as LocalThread[])
       for (const thread of threads) {
         const owner = owners.get(directoryKey(thread.cwd))
-        if (owner !== undefined && !thread.active && thread.updatedAt >= cutoff &&
+        if (owner !== undefined && !thread.active &&
           (this.data.reviewed[thread.id] ?? 0) < thread.updatedAt) groups[owner].push(thread)
       }
       const maxJobs = 6
-      for (let index = 0; index < maxJobs && inspected < maxJobs; index++) {
+      step(`待分析 ${groups.flat().length} · 忙碌 ${threads.filter(t => t.active).length} · 未更新或未归属 ${threads.filter(t => !t.active).length - groups.flat().length}`)
+      for (let index = 0; inspected < maxJobs; index++) {
         if (!groups.some(group => group[index])) break
         for (const [projectIndex, project] of projects.entries()) {
           check()
           const thread = groups[projectIndex][index]
           if (!thread || (this.data.reviewed[thread.id] ?? 0) >= thread.updatedAt || inspected >= maxJobs || this.quotaBlocked || this.limitReached(settings)) continue
           if (!this.data.projects.some(item => item.id === project.id && !item.inactive)) continue
-          const excerpts = await readExcerpts(client, thread.id)
+          let coverage = ''
+          const excerpts = await readExcerpts(client, thread.id, summary => { coverage = summary; step(project.name + ' · ' + summary) })
           check()
           if (!excerpts.length) {
             // A new thread may only have an unfinished turn. Allow it to be checked next sync.
             continue
           }
           const previous = this.data.cards.filter(card => card.projectId === project.id).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 35)
-          await this.commit(false, data => {
-            const today = day()
-            data.usage = { day: today, calls: (data.usage.day === today ? data.usage.calls : 0) + 1 }
-          })
+          await this.reserveCall(settings)
           check()
           inspected++
           step(`分析第 ${inspected} 个会话`)
-          const result = parseReview(await client.run(analysisRoot, reviewPrompt(project.notes, excerpts, previous, thread.id), {
+          const result = parseReview(await client.run(analysisRoot, reviewPrompt(project.notes, excerpts, previous, thread.id, project.memories?.find(m => m.threadId === thread.id)), {
             model, reasoningEffort: settings.reasoningEffort, serviceTier: settings.serviceTier,
             ephemeral: true, signal: controller.signal, schema: reviewSchema, config,
           }), excerpts)
           check()
           newCards += await this.commit(false, data => {
-            if (!data.projects.some(item => item.id === project.id && !item.inactive)) return 0
+            const current = data.projects.find(item => item.id === project.id && !item.inactive)
+            if (!current) return 0
+            if (result.memory) {
+              current.memories = [{ ...result.memory, threadId: thread.id, name: thread.name, updatedAt: thread.updatedAt, coverage },
+                ...(current.memories ?? []).filter(m => m.threadId !== thread.id)].sort((a,b) => b.updatedAt - a.updatedAt).slice(0, 100)
+            }
             let added = 0
             for (const id of result.resolvedIds) {
               const card = data.cards.find(item => item.id === id && item.projectId === project.id)
               if (!card || !previous.some(item => item.id === id)) continue
               const sourceDone = openCard(card) && card.source?.threadId === thread.id && card.source.updatedAt < thread.updatedAt
-              const targetDone = card.status === 'handed-off' && card.target?.threadId === thread.id &&
+              const targetDone = !card.automatic && card.status === 'handed-off' && card.target?.threadId === thread.id &&
                 card.target.progress === 'review' && excerpts.some(entry => entry.role === 'assistant' && entry.turnId === card.target?.executionTurn)
               if (sourceDone || targetDone) {
                 card.status = 'resolved'
@@ -729,16 +909,59 @@ export class TaskInbox {
                 data.cards.push({ id: randomUUID(), projectId: project.id, ...this.cardFields(suggestion), source, status: 'ready', updatedAt: Date.now() })
               }
             }
+            step(`${project.name} · 已分析 · 建议 ${result.suggestions.length} · 新增 ${added} · 更新或重复 ${result.suggestions.length - added}`)
             data.reviewed[thread.id] = thread.updatedAt
             return added
           })
         }
         if (this.quotaBlocked || this.limitReached(settings)) break
       }
+      // Plan from durable summaries even if every thread is unchanged.
+      const ready = this.state.cards.filter(card => card.status === 'ready' && (!refresh || refresh === 'all' || card.projectId === refresh))
+      const eligible = this.data.projects.filter(p => !p.inactive && p.memories?.length &&
+        (!refresh || refresh === 'all' || refresh === p.id) &&
+        (refresh || Date.now() - (p.plannedAt ?? 0) >= 6 * 3600_000))
+        .sort((a,b) => (a.plannedAt ?? 0) - (b.plannedAt ?? 0))
+      const plan = eligible[0]
+      let planned = false
+      if (plan && (!this.data.pausedPlanning || refresh) && (refresh || ready.length < 3) &&
+        !this.quotaBlocked && !this.limitReached(settings)) {
+        check()
+        const previous = this.data.cards.filter(c => c.projectId === plan.id).sort((a,b) => b.updatedAt - a.updatedAt)
+        await this.reserveCall(settings)
+        check()
+        step(`${plan.name} · 主动规划 · 最近 ${Math.min(12,plan.memories!.length)} 份摘要`)
+        const raw = await client.run(analysisRoot, planningPrompt(plan, previous), {
+          model, reasoningEffort: settings.reasoningEffort, serviceTier: settings.serviceTier,
+          ephemeral: true, signal: controller.signal, schema: planningSchema, config,
+        })
+        check()
+        planned = true
+        newCards += await this.commit(false, data => {
+          const current = data.projects.find(p => p.id === plan.id && !p.inactive)
+          if (!current || (data.pausedPlanning && !refresh)) return 0
+          const { total, ranked } = rankIdeas(raw, current, data.cards.filter(c => c.projectId === plan.id))
+          const picks = ranked.slice(0, refresh ? 3 : 3 - ready.length)
+          step(`候选 ${total} · 重复、低分或无依据 ${total-ranked.length} · 出牌 ${picks.length}`)
+          current.plannedAt = Date.now()
+          if (refresh && picks.length) for (const old of data.cards) {
+            if (old.idea && old.projectId === plan.id && openCard(old) && ready.some(c => c.id === old.id) && !this.launching.has(old.id)) {
+              old.status = 'later'
+              old.snoozedUntil = Date.now() + 24 * 3600_000
+            }
+          }
+          for (const [index, pick] of picks.entries()) data.cards.push({
+            ...pick, id: randomUUID(), projectId: plan.id, status: 'ready', route: 'project', updatedAt: Date.now() - index,
+          })
+          return picks.length
+        })
+      } else step(this.data.pausedPlanning ? '主动规划已暂停' : !plan ? '暂无摘要或规划冷却中' : '已有三张待办或额度受限')
       this.details.updatedAt = Date.now()
       this.details.message = this.quotaBlocked ? 'Codex 额度已用完，保留待处理会话'
         : this.limitReached(settings) ? '已达到今天的出牌次数上限'
           : newCards ? `新增 ${newCards} 张待办卡牌`
+            : planned ? '已规划，暂无新方向，保留原卡牌'
+              : refresh && !plan ? '暂无可用摘要，请先同步项目会话'
             : inspected ? '已检查更新的会话，暂无新待办'
               : threads.length ? '暂无需要重新检查的会话' : '已添加的目录还没有本机 Codex 会话'
     } catch (error) {
@@ -756,6 +979,8 @@ export class TaskInbox {
       }
     } finally {
       client.close()
+      const summary = controller.signal.aborted ? '同步取消' : this.details.message
+      await this.commit(false, data => this.record(data, [summary, ...trace].join('\n'))).catch(() => {})
       if (controller.signal.aborted) { this.details.status = 'idle'; this.details.message = ''; this.publish() } else {
         if (this.details.status !== 'error') this.details.status = 'waiting'
         this.publish()
@@ -774,7 +999,7 @@ export class TaskInbox {
   private async trackExecutions(client: CodexClient, threads: LocalThread[], check: () => void) {
     for (const card of this.data.cards) {
       const target = card.target
-      if (!this.syncTarget(card) || card.status !== 'handed-off' || !target?.threadId || !target.draft ||
+      if (card.automatic || !this.syncTarget(card) || card.status !== 'handed-off' || !target?.threadId || !target.draft ||
         target.progress === 'review' || target.progress === 'failed' ||
         !threads.some(thread => thread.id === target.threadId && directoryKey(thread.cwd) === directoryKey(target.cwd))) continue
       check()
@@ -792,7 +1017,7 @@ export class TaskInbox {
   }
 
   private async reconcileDrafts(client: CodexClient, threads: LocalThread[], check: () => void) {
-    const pending = this.data.cards.filter(card => this.syncTarget(card) && card.target?.openedAt && !card.target.threadId && card.target.draft)
+    const pending = this.data.cards.filter(card => !card.automatic && this.syncTarget(card) && card.target?.openedAt && !card.target.threadId && card.target.draft)
     if (!pending.length) return
     const known = new Set(this.data.cards.map(card => card.target?.threadId).filter(Boolean))
     const matches = new Map<string, string[]>()

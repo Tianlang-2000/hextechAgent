@@ -76,6 +76,9 @@ test('uses complete chat messages and checks every evidence quote against its ex
   assert.deepEqual(excerpts.map(({ role, turnId }) => [role, turnId]), [['user', 'finished'], ['assistant', 'finished']])
   assert.equal(parseReview(review(), excerpts).suggestions.length, 0)
   assert.equal(parseReview(review(), excerpts.slice(1)).suggestions.length, 1)
+  const oversized = JSON.parse(review())
+  oversized.suggestions[0].prompt = 'a'.repeat(401)
+  assert.equal(parseReview(JSON.stringify(oversized), excerpts.slice(1)).suggestions.length, 0)
   const decision = JSON.parse(review())
   decision.suggestions[0].choices = [
     { label: 'Clean install', prompt: 'Verify a clean installation.' },
@@ -399,4 +402,94 @@ test('routing timeout retains the RPC caller and scheduler state without dispatc
   await inbox.stop()
   assert.equal(inbox.state.running, false)
   assert.equal(inbox.state.status, 'idle')
+})
+
+test('history paging keeps both ends of long messages without changing stored turns', async () => {
+  const text = 'start' + 'x'.repeat(9000) + 'end'
+  const item = { type: 'agentMessage', text }
+  let report = ''
+  const excerpts = await readExcerpts({ request: async (_, params: any) => params.cursor
+    ? { data: [{ id: 'older', status: 'completed', items: [sourceMessage] }] }
+    : { data: [{ id: 'latest', status: 'completed', items: [item] }], nextCursor: 'more' }
+  }, sourceId, value => { report = value })
+  assert.equal(excerpts[0].text, evidence)
+  assert.match(excerpts[1].text, /^start.*已截取.*end$/s)
+  assert.match(report, /有截取/)
+  assert.equal(item.text, text)
+})
+
+test('plans on unchanged conversations, validates evidence and honors cooldown and mute', async t => {
+  const { inbox, fake, project } = await scenario(t)
+  const memory = { goals: [evidence], decisions: [], pending: [], rejected: [], done: [], problems: [], opportunities: [] }
+  let plans = 0
+  fake.run = async (_, prompt, options) => {
+    if (!('ideas' in (options.schema as any).properties)) return JSON.stringify({ memory, suggestions: [], resolvedIds: [] })
+    assert.ok(prompt.includes(evidence))
+    plans++
+    return JSON.stringify({ ideas: [95,80,65,55,99,100].map((score,i) => ({
+      title: 'Idea '+plans+i, prompt: 'Test '+plans+i, basis: i===4 ? 'invented' : evidence, score,
+      threadId: sourceId, reason: 'test', kind: i===5 ? '联动' : i===1 ? '探索' : '优化',
+    })) })
+  }
+  await inbox.planningPreference(true)
+  await inbox.sync()
+  assert.equal(inbox.state.projects[0].memories?.length, 1)
+  assert.equal(plans, 0)
+  await inbox.planningPreference(false)
+  await inbox.sync()
+  assert.deepEqual(inbox.state.cards.map(c => c.idea?.score).sort(), [65,80,95])
+  await inbox.muteIdea(inbox.state.cards.find(c => c.idea?.kind === '探索')!.id, true)
+  await inbox.sync()
+  assert.equal(plans, 1)
+  await inbox.sync(project.id)
+  assert.equal(plans, 2)
+  assert.deepEqual(inbox.state.cards.filter(c => c.status === 'ready').map(c => c.idea?.kind), ['优化','优化'])
+})
+
+test('executes exactly the selected prompt in the original thread and waits for acceptance', async t => {
+  const { inbox, fake } = await scenario(t)
+  await inbox.sync()
+  const id = inbox.state.cards[0].id
+  const draft = 'long '.repeat(400).trim()
+  fake.run = async (_, prompt, options) => {
+    assert.equal(options.resume, sourceId)
+    assert.equal(options.write, false)
+    assert.equal(prompt, draft)
+    await options.beforeTurn!(sourceId)
+    await options.onTurn!('turn-2')
+    return 'verified'
+  }
+  await inbox.handoff(id, draft, undefined, false, false, false, true)
+  for (let i=0; i<200 && inbox.state.executing?.length; i++) await new Promise(resolve => setTimeout(resolve,10))
+  const card = inbox.state.cards[0]
+  assert.equal(card.failure, undefined)
+  assert.equal(card.result, 'verified')
+  assert.equal(card.target?.executionTurn, 'turn-2')
+  assert.equal(card.target?.progress, 'review')
+  await inbox.disposition(id,'resolved')
+  assert.equal(inbox.state.cards[0].status,'resolved')
+})
+
+test('cancel interrupts only the selected turn and keeps failure visible', async t => {
+  const { inbox, fake } = await scenario(t)
+  await inbox.sync()
+  const id = inbox.state.cards[0].id
+  const request = fake.request.bind(fake)
+  let interrupted: unknown
+  fake.request = async (method, params) => {
+    if (method === 'turn/interrupt') { interrupted = params; return {} }
+    return request(method,params)
+  }
+  fake.run = async (_, __, options) => {
+    await options.beforeTurn!(sourceId)
+    await options.onTurn!('turn-3')
+    return new Promise<string>((_,reject) => options.signal.addEventListener('abort', () => reject(new Error('stop'))))
+  }
+  await inbox.handoff(id,'test',undefined,false,false,false,true)
+  for (let i=0; i<200 && !inbox.state.cards[0].target?.executionTurn; i++) await new Promise(resolve => setTimeout(resolve,10))
+  await inbox.cancelExecution(id)
+  assert.deepEqual(interrupted,{threadId:sourceId,turnId:'turn-3'})
+  assert.equal(inbox.state.cards[0].target?.progress,'failed')
+  assert.match(inbox.state.cards[0].failure!,/停止/)
+  assert.deepEqual(inbox.state.executing,[])
 })

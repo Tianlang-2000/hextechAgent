@@ -14,7 +14,14 @@ export interface AgentState {
   finding: Finding | null; backlog: Finding[]; report: string; reportPath: string; logs: Log[]; error: string;
   reports: ReportEntry[];
 }
-export interface InboxProject { id: string; name: string; root: string; notes: string; inactive?: boolean }
+export interface ThreadMemory {
+  threadId: string; name: string; updatedAt: number; coverage: string
+  goals: string[]; decisions: string[]; done: string[]; pending: string[]; problems: string[]; opportunities: string[]; rejected: string[]
+}
+export type IdeaKind = '优化' | '探索' | '联动'
+export interface InboxProject {
+  memories?: ThreadMemory[]; plannedAt?: number; muted?: IdeaKind[]
+ id: string; name: string; root: string; notes: string; inactive?: boolean }
 export type CardRoute = 'continue' | 'project' | 'standalone' | 'choose'
 export interface CardSource {
   threadId: string; turnId: string; threadName: string; quote: string; updatedAt: number
@@ -33,6 +40,8 @@ export interface CardGit {
 }
 export interface TaskCard {
   id: string; projectId: string | null; title: string; reason: string; prompt: string;
+  idea?: { kind: IdeaKind; score: number; parent?: string; basis: string }
+  result?: string; failure?: string; automatic?: boolean
   choices?: TaskChoice[];
   source?: CardSource; route: CardRoute; status: 'ready' | 'later' | 'dismissed' | 'handed-off' | 'resolved';
   updatedAt: number; snoozedUntil?: number; target?: { cwd: string; threadId?: string; openedAt?: number; draft?: string;
@@ -42,13 +51,14 @@ export interface TaskCard {
 export interface ProjectCandidate { root: string; name: string }
 export interface ThreadCandidate { id: string; name: string; updatedAt: number; cwd?: string }
 export interface InboxState {
+  events?: string[]; pausedPlanning?: boolean; executing?: string[]; executionStage?: string
   lastSyncError?: string
   projects: InboxProject[]; cards: TaskCard[]; candidates: ProjectCandidate[];
   status: 'idle' | 'syncing' | 'waiting' | 'error'; message: string; running: boolean;
   updatedAt?: number; quotaRemaining: number | null; dailyCalls: number;
   desktopCooldownUntil?: number;
 }
-export interface DesktopCard { id: string; title: string; reason: string; project: string; route: CardRoute }
+export interface DesktopCard { badge?: string; id: string; title: string; reason: string; project: string; route: CardRoute }
 export interface DesktopState {
   cards: DesktopCard[]; projects: { id: string; name: string }[]; expanded: boolean; selecting: boolean; reward: string;
 }
